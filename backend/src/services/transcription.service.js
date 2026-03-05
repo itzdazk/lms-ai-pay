@@ -10,6 +10,8 @@ import { prisma } from '../config/database.config.js'
 import { TRANSCRIPT_STATUS } from '../config/constants.js'
 import { enqueueTranscriptionJob } from '../queues/transcription.queue.js'
 import pathUtil from '../utils/path.util.js'
+import TranscriptCleaner from '../utils/transcript-cleaner.util.js'
+import TranscriptChunker from '../utils/transcript-chunker.util.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -24,7 +26,7 @@ class TranscriptionService {
         this.language = config.WHISPER_LANGUAGE || ''
         this.forceFp16 = config.WHISPER_FP16 === true
         this.outputDir = this._resolveOutputDir(
-            config.WHISPER_OUTPUT_DIR || path.join('uploads', 'transcripts')
+            config.WHISPER_OUTPUT_DIR || path.join('uploads', 'transcripts'),
         )
         this.activeJobs = new Map()
     }
@@ -59,7 +61,7 @@ class TranscriptionService {
                         {
                             stdio: 'ignore',
                             detached: true,
-                        }
+                        },
                     )
                     killProcess.unref()
                 } else {
@@ -70,34 +72,34 @@ class TranscriptionService {
                                 try {
                                     job.kill('SIGKILL')
                                     logger.warn(
-                                        `Force killed transcription job for lesson ${lessonId} after SIGTERM timeout`
+                                        `Force killed transcription job for lesson ${lessonId} after SIGTERM timeout`,
                                     )
                                 } catch (err) {
                                     logger.error(
-                                        `Failed to force kill transcription job for lesson ${lessonId}: ${err.message}`
+                                        `Failed to force kill transcription job for lesson ${lessonId}: ${err.message}`,
                                     )
                                 }
                             }
                         }, 2000)
                     } catch (err) {
                         logger.error(
-                            `Failed to send SIGTERM to transcription job for lesson ${lessonId}: ${err.message}`
+                            `Failed to send SIGTERM to transcription job for lesson ${lessonId}: ${err.message}`,
                         )
                         try {
                             job.kill('SIGKILL')
                         } catch (killErr) {
                             logger.error(
-                                `Failed to kill transcription job for lesson ${lessonId}: ${killErr.message}`
+                                `Failed to kill transcription job for lesson ${lessonId}: ${killErr.message}`,
                             )
                         }
                     }
                 }
                 logger.info(
-                    `Cancelled transcription job for lesson ${lessonId} (PID: ${job.pid})`
+                    `Cancelled transcription job for lesson ${lessonId} (PID: ${job.pid})`,
                 )
             } catch (error) {
                 logger.error(
-                    `Failed to cancel transcription job for lesson ${lessonId}: ${error.message}`
+                    `Failed to cancel transcription job for lesson ${lessonId}: ${error.message}`,
                 )
             } finally {
                 this.activeJobs.delete(lessonId)
@@ -139,12 +141,12 @@ class TranscriptionService {
                 courseId: await this._getCourseId(lessonId),
             })
             logger.info(
-                `Queued transcription job ${job.id} for lesson ${lessonId}`
+                `Queued transcription job ${job.id} for lesson ${lessonId}`,
             )
             return job
         } catch (error) {
             logger.error(
-                `Failed to queue transcription job for lesson ${lessonId}: ${error.message}`
+                `Failed to queue transcription job for lesson ${lessonId}: ${error.message}`,
             )
             throw error
         }
@@ -178,7 +180,7 @@ class TranscriptionService {
 
         if (!videoPath || !lessonId) {
             logger.warn(
-                'Missing videoPath or lessonId. Skip Whisper transcription.'
+                'Missing videoPath or lessonId. Skip Whisper transcription.',
             )
             return null
         }
@@ -211,7 +213,7 @@ class TranscriptionService {
             : path.resolve(__dirname, '../../', videoPath)
         const baseName = path.basename(
             absoluteVideoPath,
-            path.extname(absoluteVideoPath)
+            path.extname(absoluteVideoPath),
         )
 
         const args = [
@@ -237,7 +239,7 @@ class TranscriptionService {
         }
 
         logger.info(
-            `Starting Whisper transcription for lesson ${lessonId} (user ${userId}, source ${source})`
+            `Starting Whisper transcription for lesson ${lessonId} (user ${userId}, source ${source})`,
         )
 
         return new Promise((resolve, reject) => {
@@ -265,7 +267,7 @@ class TranscriptionService {
 
                 if (signal === 'SIGTERM' || signal === 'SIGKILL') {
                     logger.info(
-                        `Whisper transcription cancelled for lesson ${lessonId}`
+                        `Whisper transcription cancelled for lesson ${lessonId}`,
                     )
                     await prisma.lesson.update({
                         where: { id: lessonId },
@@ -276,14 +278,14 @@ class TranscriptionService {
                     // Job cancelled, return early
                     return reject(
                         new Error(
-                            'Việc chuyển đổi âm thanh thành văn bản đã bị hủy'
-                        )
+                            'Việc chuyển đổi âm thanh thành văn bản đã bị hủy',
+                        ),
                     )
                 }
 
                 if (code !== 0) {
                     const error = new Error(
-                        `Tiến trình Whisper đã thoát với mã lỗi ${code}`
+                        `Tiến trình Whisper đã thoát với mã lỗi ${code}`,
                     )
                     logger.error(error.message)
                     await prisma.lesson.update({
@@ -299,12 +301,12 @@ class TranscriptionService {
                     const transcriptFilename = `${baseName}.srt`
                     const transcriptPath = path.join(
                         this.outputDir,
-                        transcriptFilename
+                        transcriptFilename,
                     )
 
                     if (!fs.existsSync(transcriptPath)) {
                         logger.warn(
-                            `Whisper finished but transcript file missing for lesson ${lessonId}`
+                            `Whisper finished but transcript file missing for lesson ${lessonId}`,
                         )
                         return resolve(null)
                     }
@@ -317,17 +319,17 @@ class TranscriptionService {
 
                     if (!lesson) {
                         logger.error(
-                            `Lesson ${lessonId} not found for transcript save`
+                            `Lesson ${lessonId} not found for transcript save`,
                         )
                         return resolve(null)
                     }
 
                     // Get course transcript directory and ensure it exists
                     const courseTranscriptDir = pathUtil.getTranscriptDir(
-                        lesson.courseId
+                        lesson.courseId,
                     )
                     const absoluteTranscriptDir = path.isAbsolute(
-                        courseTranscriptDir
+                        courseTranscriptDir,
                     )
                         ? courseTranscriptDir
                         : path.join(process.cwd(), courseTranscriptDir)
@@ -335,79 +337,108 @@ class TranscriptionService {
                     if (!fs.existsSync(absoluteTranscriptDir)) {
                         fs.mkdirSync(absoluteTranscriptDir, { recursive: true })
                         logger.info(
-                            `Created transcript directory: ${absoluteTranscriptDir}`
+                            `Created transcript directory: ${absoluteTranscriptDir}`,
                         )
                     }
 
                     // Move transcript file from outputDir to course transcript directory
                     const finalTranscriptPath = path.join(
                         absoluteTranscriptDir,
-                        transcriptFilename
+                        transcriptFilename,
                     )
                     fs.renameSync(transcriptPath, finalTranscriptPath)
                     logger.info(
-                        `Moved transcript from ${transcriptPath} to ${finalTranscriptPath}`
+                        `Moved transcript from ${transcriptPath} to ${finalTranscriptPath}`,
                     )
 
                     const transcriptUrl = `/uploads/courses/${lesson.courseId}/transcripts/${transcriptFilename}`
                     let transcriptJsonUrl = null
+                    let transcriptChunksJsonUrl = null
 
                     await prisma.lesson.update({
                         where: { id: lessonId },
                         data: {
                             transcriptUrl,
                             transcriptJsonUrl,
+                            transcriptChunksJsonUrl,
                             transcriptStatus: TRANSCRIPT_STATUS.COMPLETED,
                         },
                     })
 
                     try {
                         const jsonFilename = `${baseName}.json`
-                        const jsonPath = path.join(this.outputDir, jsonFilename)
-                        const segments = this._convertSrtToJson(
-                            finalTranscriptPath
-                        )
+                        const chunksFilename = `${baseName}_chunks.json`
+                        const segments =
+                            this._convertSrtToJson(finalTranscriptPath)
+
+                        // Cải tiến: Clean segments (gộp câu, bỏ filler, chuẩn hóa)
+                        const cleanedSegments =
+                            TranscriptCleaner.clean(segments)
+
                         const finalJsonPath = path.join(
                             absoluteTranscriptDir,
-                            jsonFilename
+                            jsonFilename,
                         )
                         fs.writeFileSync(
                             finalJsonPath,
-                            JSON.stringify(segments, null, 2),
-                            'utf-8'
+                            JSON.stringify(cleanedSegments, null, 2),
+                            'utf-8',
                         )
                         transcriptJsonUrl = `/uploads/courses/${lesson.courseId}/transcripts/${jsonFilename}`
 
-                        // Update database with JSON URL after successful creation
+                        // Chạy Semantic Chunking và lưu thành file chunks riêng
+                        const semanticChunks = TranscriptChunker.chunk(
+                            cleanedSegments,
+                            {
+                                targetWords: 400,
+                                overlapWords: 50,
+                            },
+                        )
+                        const finalChunksPath = path.join(
+                            absoluteTranscriptDir,
+                            chunksFilename,
+                        )
+                        fs.writeFileSync(
+                            finalChunksPath,
+                            JSON.stringify(semanticChunks, null, 2),
+                            'utf-8',
+                        )
+                        transcriptChunksJsonUrl = `/uploads/courses/${lesson.courseId}/transcripts/${chunksFilename}`
+
+                        // Update database with JSON URLs after successful creation
                         await prisma.lesson.update({
                             where: { id: lessonId },
-                            data: { transcriptJsonUrl },
+                            data: {
+                                transcriptJsonUrl,
+                                transcriptChunksJsonUrl,
+                            },
                         })
 
                         logger.info(
-                            `Generated transcript JSON for lesson ${lessonId}: ${transcriptJsonUrl}`
+                            `Generated transcript JSON for lesson ${lessonId}: ${transcriptJsonUrl}`,
                         )
                     } catch (jsonError) {
                         logger.error(
-                            `Failed to convert transcript to JSON for lesson ${lessonId}: ${jsonError.message}`
+                            `Failed to convert transcript to JSON for lesson ${lessonId}: ${jsonError.message}`,
                         )
                     }
 
                     logger.info(
-                        `Whisper transcription completed for lesson ${lessonId}: ${transcriptUrl}`
+                        `Whisper transcription completed for lesson ${lessonId}: ${transcriptUrl}`,
                     )
 
                     resolve({
                         lessonId,
                         transcriptUrl,
                         transcriptJsonUrl,
+                        transcriptChunksJsonUrl,
                         transcriptPath: finalTranscriptPath,
                         source,
                     })
                 } catch (error) {
                     logger.error(
                         `Failed to finalize Whisper transcript for lesson ${lessonId}`,
-                        error
+                        error,
                     )
                     await prisma.lesson.update({
                         where: { id: lessonId },
@@ -434,7 +465,7 @@ class TranscriptionService {
         // WebVTT format: 00:00:00.000 --> 00:00:05.000
         webvttContent += srtContent.replace(
             /(\d{2}:\d{2}:\d{2}),(\d{3})/g,
-            '$1.$2'
+            '$1.$2',
         )
 
         return webvttContent
@@ -457,7 +488,7 @@ class TranscriptionService {
 
             if (!parsed.valid) {
                 logger.warn(
-                    `Invalid subtitle format, falling back to manual parsing. Errors: ${parsed.errors.join(', ')}`
+                    `Invalid subtitle format, falling back to manual parsing. Errors: ${parsed.errors.join(', ')}`,
                 )
                 // Fallback to manual parsing if node-webvtt fails
                 return this._convertSrtToJsonManual(srtContent)
@@ -472,13 +503,13 @@ class TranscriptionService {
             }))
 
             logger.debug(
-                `Successfully parsed ${segments.length} segments using node-webvtt`
+                `Successfully parsed ${segments.length} segments using node-webvtt`,
             )
 
             return segments
         } catch (error) {
             logger.error(
-                `Failed to parse SRT with node-webvtt: ${error.message}. Falling back to manual parsing.`
+                `Failed to parse SRT with node-webvtt: ${error.message}. Falling back to manual parsing.`,
             )
             // Fallback to manual parsing if node-webvtt throws error
             return this._convertSrtToJsonManual(srtContent)
