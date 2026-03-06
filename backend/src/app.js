@@ -27,7 +27,7 @@ app.use(
     helmet({
         contentSecurityPolicy: false,
         crossOriginEmbedderPolicy: false,
-    })
+    }),
 )
 
 // CORS configuration
@@ -47,7 +47,7 @@ app.use(
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
         allowedHeaders: ['Content-Type', 'Authorization'],
         exposedHeaders: ['Content-Type', 'Content-Length'],
-    })
+    }),
 )
 
 // Body parser middleware
@@ -105,11 +105,11 @@ app.use((req, res, next) => {
             return str
                 .replace(
                     /<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi,
-                    ''
+                    '',
                 )
                 .replace(
                     /<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi,
-                    ''
+                    '',
                 )
                 .replace(/javascript:/gi, '')
                 .replace(/on\w+\s*=/gi, '')
@@ -147,7 +147,7 @@ app.use((req, res, next) => {
 app.use(
     hpp({
         whitelist: ['sort', 'page', 'limit', 'category', 'level', 'tags'],
-    })
+    }),
 )
 
 // Rate limiting
@@ -196,7 +196,7 @@ app.use('/uploads', (req, res, next) => {
     }
     res.set('Access-Control-Allow-Methods', 'GET, OPTIONS')
     res.set('Access-Control-Allow-Headers', 'Content-Type')
-    
+
     // Handle preflight requests
     if (req.method === 'OPTIONS') {
         return res.status(200).end()
@@ -204,10 +204,7 @@ app.use('/uploads', (req, res, next) => {
     next()
 })
 
-app.use(
-    '/uploads',
-    express.static(path.join(__dirname, '../uploads'))
-)
+app.use('/uploads', express.static(path.join(__dirname, '../uploads')))
 
 // API routes
 app.use(`/api/${config.API_VERSION}`, routes)
@@ -242,6 +239,19 @@ if (config.WHISPER_ENABLED !== false && config.WORKER_MODE !== 'hls-only') {
         logger.info('Transcription worker started')
     } catch (err) {
         logger.warn(`Failed to start transcription worker: ${err.message}`)
+    }
+}
+
+// Start summarization worker
+if (config.RAG_ENABLED !== false) {
+    try {
+        console.log('--- ATTEMPTING TO START SUMMARIZATION WORKER ---')
+        await import('./workers/summarization.worker.js')
+        logger.info('Summarization worker started')
+        console.log('--- SUMMARIZATION WORKER STARTED SUCCESSFULLY ---')
+    } catch (err) {
+        logger.warn(`Failed to start summarization worker: ${err.message}`)
+        console.error('--- FAILED TO START SUMMARIZATION WORKER ---', err)
     }
 }
 

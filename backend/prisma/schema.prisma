@@ -233,6 +233,7 @@ model Lesson {
   quizzes       Quiz[]
   conversations Conversation[]
   lessonNotes   LessonNote[]
+  transcriptChunks TranscriptChunk[]
 
   @@unique([courseId, slug])
   @@index([courseId])
@@ -671,4 +672,26 @@ model CouponUsage {
   @@index([couponId])
   @@index([userId])
   @@map("coupon_usages")
+}
+
+// =====================================================
+// 20. TRANSCRIPT CHUNKS
+// =====================================================
+model TranscriptChunk {
+  id          Int      @id @default(autoincrement())
+  lessonId    Int      @map("lesson_id")
+  lesson      Lesson   @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  chunkIndex  Int      @map("chunk_index")
+  startTime   Float    @map("start_time")
+  endTime     Float    @map("end_time")
+  text        String   @db.Text
+  summary     String?  @db.Text
+  embedding   Unsupported("vector(768)")? @map("embedding") // RAG: Vector embedding for chunk semantic search
+  embeddingModel String? @map("embedding_model") @db.VarChar(50) 
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@unique([lessonId, chunkIndex])
+  @@index([lessonId])
+  @@map("transcript_chunks")
 }

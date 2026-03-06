@@ -9,6 +9,7 @@ import logger from '../config/logger.config.js'
 import { prisma } from '../config/database.config.js'
 import { TRANSCRIPT_STATUS } from '../config/constants.js'
 import { enqueueTranscriptionJob } from '../queues/transcription.queue.js'
+import { enqueueSummarizationJob } from '../queues/summarization.queue.js'
 import pathUtil from '../utils/path.util.js'
 import TranscriptCleaner from '../utils/transcript-cleaner.util.js'
 import TranscriptChunker from '../utils/transcript-chunker.util.js'
@@ -412,6 +413,14 @@ class TranscriptionService {
                                 transcriptJsonUrl,
                                 transcriptChunksJsonUrl,
                             },
+                        })
+
+                        // Sau khi lưu xong chunks, báo queue tóm tắt (background job)
+                        await enqueueSummarizationJob({
+                            lessonId,
+                            courseId: lesson.courseId,
+                            transcriptChunksJsonUrl,
+                            chunksPath: finalChunksPath,
                         })
 
                         logger.info(

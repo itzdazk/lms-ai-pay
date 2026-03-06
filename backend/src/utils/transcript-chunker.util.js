@@ -80,8 +80,12 @@ class TranscriptChunker {
             return [
                 {
                     index: 1,
-                    startTime: segments[0]?.startTime || 0,
-                    endTime: segments[segments.length - 1]?.endTime || 0,
+                    startTime:
+                        segments[0]?.startTime || segments[0]?.start || 0,
+                    endTime:
+                        segments[segments.length - 1]?.endTime ||
+                        segments[segments.length - 1]?.end ||
+                        0,
                     text: segments.map((s) => s.text).join(' '),
                     wordCount: segments.reduce(
                         (sum, s) =>
@@ -106,8 +110,14 @@ class TranscriptChunker {
 
         return {
             index,
-            startTime: segments[0].startTime,
-            endTime: segments[segments.length - 1].endTime,
+            startTime:
+                segments[0].startTime !== undefined
+                    ? segments[0].startTime
+                    : segments[0].start || 0,
+            endTime:
+                segments[segments.length - 1].endTime !== undefined
+                    ? segments[segments.length - 1].endTime
+                    : segments[segments.length - 1].end || 0,
             text,
             wordCount: text.split(/\s+/).filter((w) => w.length > 0).length,
             // (Optional) có thể gỡ segments ra để giảm size JSON, nhưng giữ lại cũng tiện cho debug

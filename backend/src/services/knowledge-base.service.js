@@ -15,7 +15,7 @@ class KnowledgeBaseService {
         // Cache parsed transcripts to avoid re-parsing (in-memory cache)
         this.transcriptCache = new Map()
         this.cacheMaxAge = 5 * 60 * 1000 // 5 minutes
-        
+
         // Cache search results for same query (shared across users if same courses)
         this.searchCache = new Map()
         this.searchCacheMaxAge = 2 * 60 * 1000 // 2 minutes
@@ -23,9 +23,9 @@ class KnowledgeBaseService {
         // Minimum relevance thresholds to filter out irrelevant results
         // Results below these thresholds will be filtered out to save tokens and avoid confusion
         this.MIN_RELEVANCE_THRESHOLD = {
-            TRANSCRIPT: 0.4,  // Transcripts need higher relevance (more specific)
-            LESSON: 0.35,     // Lessons can be slightly lower
-            COURSE: 0.3       // Courses can be lowest (broader context)
+            TRANSCRIPT: 0.4, // Transcripts need higher relevance (more specific)
+            LESSON: 0.35, // Lessons can be slightly lower
+            COURSE: 0.3, // Courses can be lowest (broader context)
         }
     }
 
@@ -63,19 +63,19 @@ class KnowledgeBaseService {
                 : []
 
             logger.debug(
-                `Loaded transcript from JSON: ${jsonPath} (${segments.length} segments)`
+                `Loaded transcript from JSON: ${jsonPath} (${segments.length} segments)`,
             )
         } catch (jsonError) {
             // JSON not found or invalid, fallback to parse SRT/VTT/TXT
             try {
                 segments = await TranscriptParser.parse(transcriptPath)
                 logger.debug(
-                    `Parsed transcript from ${path.extname(transcriptPath)}: ${transcriptPath} (${segments.length} segments)`
+                    `Parsed transcript from ${path.extname(transcriptPath)}: ${transcriptPath} (${segments.length} segments)`,
                 )
             } catch (parseError) {
                 logger.error(
                     `Failed to load transcript from ${transcriptPath}:`,
-                    parseError
+                    parseError,
                 )
                 throw parseError
             }
@@ -108,314 +108,192 @@ class KnowledgeBaseService {
         lessonId = null,
         courseId = null,
         userId = null,
-        enrolledCourseIds = null
+        enrolledCourseIds = null,
     ) {
         try {
-            // Lấy lessons có transcript
-            const whereClause = {
-                isPublished: true,
-            }
-
-            if (lessonId) {
-                whereClause.id = lessonId
-                logger.debug(`Searching transcript for specific lessonId: ${lessonId}`)
-                // NOTE: Do NOT apply transcriptUrl constraint when searching specific lesson
-                // Allow finding lessons without transcripts so fallback logic can work
-            } else {
-                // Only require transcript when not searching specific lesson (course, user, general search)
-                whereClause.transcriptUrl = { not: null }
-                
-                if (courseId) {
-                    whereClause.courseId = courseId
-                    logger.debug(`Searching transcript for specific courseId: ${courseId}`)
-                } else if (userId && enrolledCourseIds && enrolledCourseIds.length > 0) {
-                    // Use provided courseIds to avoid duplicate query
-                    whereClause.courseId = {
-                        in: enrolledCourseIds,
-                    }
-                } else if (userId) {
-                    // Fallback: fetch if not provided
-                    const enrolledCourses = await prisma.enrollment.findMany({
-                        where: { userId, status: 'ACTIVE' },
-                        select: { courseId: true },
-                    })
-                    whereClause.courseId = {
-                        in: enrolledCourses.map((e) => e.courseId),
-                    }
-                }
-            }
-
-            const lessons = await prisma.lesson.findMany({
-                where: whereClause,
-                select: {
-                    id: true,
-                    courseId: true,
-                    title: true,
-                    slug: true,
-                    videoUrl: true,
-                    transcriptUrl: true,
-                    transcriptJsonUrl: true,
-                    description: true,
-                    content: true,
-                    course: {
-                        select: {
-                            id: true,
-                            title: true,
-                            slug: true,
-                        },
-                    },
-                },
-                take: 2, // Reduced to 2 for faster performance
-            })
-
-            logger.debug(
-                `Found ${lessons.length} lessons with transcript for search: lessonId=${lessonId}, courseId=${courseId}`
-            )
-            
-            if (lessons.length === 0) {
-                logger.warn(
-                    `No lessons found with transcript. lessonId=${lessonId}, courseId=${courseId}, userId=${userId}`
+            // Check if user is asking for full transcript content or what they learned
+            const isAskingForFullTranscript =
+                /nội dung.*transcript|file transcript|transcript.*nội dung|toàn bộ.*transcript|full.*transcript/i.test(
+                    query,
                 )
-            }
+            const isAskingWhatLearned =
+                /học được gì|học được những gì|nội dung.*bài học|bài học.*nội dung|bài học này/i.test(
+                    query,
+                )
 
-            const results = []
+            // If they just want the full transcript for a specific lesson, we can fetch all chunks
+            // ordered by chunkIndex instead of doing a vector search.
+            if (
+                (isAskingForFullTranscript || isAskingWhatLearned) &&
+                lessonId
+            ) {
+                const chunks = await prisma.transcriptChunk.findMany({
+                    where: { lessonId },
+                    orderBy: { chunkIndex: 'asc' },
+                })
 
-            // Parse và search trong từng transcript
-            for (const lesson of lessons) {
-                try {
-                    // Check if transcriptUrl exists
-                    if (!lesson.transcriptUrl) {
-                        logger.warn(
-                            `Lesson ${lesson.id} has no transcriptUrl. Trying to use content/description as fallback.`
-                        )
-                        
-                        // Fallback: Search in lesson content/description if no transcript
-                        const searchableText = [
-                            lesson.title,
-                            lesson.description,
-                            lesson.content,
-                        ]
-                            .filter(Boolean)
-                            .join(' ')
-                        
-                        const fallbackRelevanceScore = this.calculateRelevanceScore(query, searchableText)
-                        if (searchableText.toLowerCase().includes(query.toLowerCase()) && 
-                            fallbackRelevanceScore >= this.MIN_RELEVANCE_THRESHOLD.TRANSCRIPT) {
-                            results.push({
-                                type: 'transcript',
-                                lessonId: lesson.id,
-                                lessonTitle: lesson.title,
-                                lessonSlug: lesson.slug,
-                                courseId: lesson.courseId,
-                                courseTitle: lesson.course.title,
-                                courseSlug: lesson.course.slug,
-                                videoUrl: lesson.videoUrl,
-                                timestamp: null,
-                                startTime: null,
-                                text: lesson.description || lesson.content || '',
-                                contextText: searchableText,
-                                excerpt: TranscriptParser.getExcerpt(searchableText, 200),
-                                highlightedText: searchableText,
-                                relevanceScore: fallbackRelevanceScore,
-                            })
-                        } else if (fallbackRelevanceScore < this.MIN_RELEVANCE_THRESHOLD.TRANSCRIPT) {
-                            logger.debug(
-                                `Filtered out fallback transcript for lesson ${lesson.id} ` +
-                                `(relevance score ${fallbackRelevanceScore.toFixed(2)} < threshold ${this.MIN_RELEVANCE_THRESHOLD.TRANSCRIPT})`
-                            )
-                        }
-                        continue
-                    }
-
-                    // Construct full path to transcript
-                    const uploadsDir = path.join(__dirname, '../../uploads')
-                    // transcriptUrl format: /uploads/transcripts/filename.srt
-                    // Remove leading /uploads/ if present
-                    const transcriptUrlPath = lesson.transcriptUrl.startsWith('/uploads/')
-                        ? lesson.transcriptUrl.substring('/uploads/'.length)
-                        : lesson.transcriptUrl
-                    const transcriptPath = path.join(uploadsDir, transcriptUrlPath)
-                    
-                    logger.debug(
-                        `Processing transcript for lesson ${lesson.id}: ${lesson.transcriptUrl} -> ${transcriptPath}`
-                    )
-
-                    // Check if file exists
-                    try {
-                        await fs.access(transcriptPath)
-                    } catch (fileError) {
-                        logger.error(
-                            `Transcript file not found for lesson ${lesson.id}: ${transcriptPath}. Error: ${fileError.message}`
-                        )
-                        // Try JSON file as fallback
-                        if (lesson.transcriptJsonUrl) {
-                            const jsonPath = path.join(
-                                uploadsDir,
-                                lesson.transcriptJsonUrl.startsWith('/uploads/')
-                                    ? lesson.transcriptJsonUrl.substring('/uploads/'.length)
-                                    : lesson.transcriptJsonUrl
-                            )
-                            try {
-                                await fs.access(jsonPath)
-                                logger.debug(`Using JSON transcript file: ${jsonPath}`)
-                                // Will be handled by _getCachedTranscript
-                            } catch (jsonError) {
-                                logger.error(
-                                    `JSON transcript file also not found: ${jsonPath}`
-                                )
-                                continue
-                            }
-                        } else {
-                            continue
-                        }
-                    }
-
-                    // Parse transcript (with caching)
-                    const segments =
-                        await this._getCachedTranscript(transcriptPath)
-
-                    // Check if user is asking for full transcript content or what they learned
-                    const isAskingForFullTranscript = /nội dung.*transcript|file transcript|transcript.*nội dung|toàn bộ.*transcript|full.*transcript/i.test(query)
-                    const isAskingWhatLearned = /học được gì|học được những gì|nội dung.*bài học|bài học.*nội dung|bài học này/i.test(query)
-                    
-                    if ((isAskingForFullTranscript || isAskingWhatLearned) && segments.length > 0) {
-                        // Return full transcript content for "what did I learn" queries
-                        const fullTranscriptText = segments.map(s => s.text).join(' ')
-                        const transcriptPreview = fullTranscriptText.length > 2000
+                if (chunks.length > 0) {
+                    const fullTranscriptText = chunks
+                        .map((c) => c.text)
+                        .join(' ')
+                    const transcriptPreview =
+                        fullTranscriptText.length > 2000
                             ? fullTranscriptText.substring(0, 2000) + '...'
                             : fullTranscriptText
-                        
-                        logger.debug(
-                            `User asking for ${isAskingForFullTranscript ? 'full transcript' : 'what they learned'}. Returning ${segments.length} segments for lesson ${lesson.id}`
-                        )
-                        
-                        results.push({
+
+                    const lesson = await prisma.lesson.findUnique({
+                        where: { id: lessonId },
+                        include: { course: true },
+                    })
+
+                    return [
+                        {
                             type: 'transcript',
                             lessonId: lesson.id,
                             lessonTitle: lesson.title,
                             lessonSlug: lesson.slug,
                             courseId: lesson.courseId,
-                            courseTitle: lesson.course.title,
-                            courseSlug: lesson.course.slug,
+                            courseTitle: lesson.course?.title,
+                            courseSlug: lesson.course?.slug,
                             videoUrl: lesson.videoUrl,
-                            timestamp: segments[0]?.startTime ? TranscriptParser.secondsToTime(segments[0].startTime) : null,
-                            startTime: segments[0]?.startTime || null,
+                            timestamp: TranscriptParser.secondsToTime(
+                                chunks[0].startTime,
+                            ),
+                            startTime: chunks[0].startTime,
                             text: fullTranscriptText,
                             contextText: fullTranscriptText,
                             excerpt: transcriptPreview,
                             highlightedText: fullTranscriptText,
-                            relevanceScore: 1.0, // High relevance for full transcript request
+                            relevanceScore: 1.0,
                             isFullTranscript: true,
-                            totalSegments: segments.length,
-                        })
-                    } else {
-                        // Search keyword trong transcript
-                        const matches = TranscriptParser.searchInTranscript(
-                            segments,
-                            query,
-                            2 // context window: lấy 2 segments trước/sau để có nhiều context hơn
-                        )
-
-                        logger.debug(
-                            `Found ${matches.length} matches in transcript for lesson ${lesson.id} with query: "${query}"`
-                        )
-
-                        if (matches.length > 0) {
-                            matches.forEach((match) => {
-                                results.push({
-                                    type: 'transcript',
-                                    lessonId: lesson.id,
-                                    lessonTitle: lesson.title,
-                                    lessonSlug: lesson.slug,
-                                    courseId: lesson.courseId,
-                                    courseTitle: lesson.course.title,
-                                    courseSlug: lesson.course.slug,
-                                    videoUrl: lesson.videoUrl,
-                                    timestamp: match.timestamp,
-                                    startTime: match.startTime,
-                                    text: match.text,
-                                    contextText: match.contextText,
-                                    excerpt: TranscriptParser.getExcerpt(
-                                        match.contextText,
-                                        500 // Increased excerpt length
-                                    ),
-                                    highlightedText:
-                                        TranscriptParser.highlightKeyword(
-                                            match.text,
-                                            query
-                                        ),
-                                    relevanceScore: this.calculateRelevanceScore(
-                                        query,
-                                        match.text
-                                    ),
-                                })
-                                // Filter by threshold - remove if below minimum
-                                const lastResult = results[results.length - 1]
-                                if (lastResult.relevanceScore < this.MIN_RELEVANCE_THRESHOLD.TRANSCRIPT) {
-                                    results.pop() // Remove if below threshold
-                                    logger.debug(
-                                        `Filtered out transcript match for lesson ${lesson.id} ` +
-                                        `(relevance score ${lastResult.relevanceScore.toFixed(2)} < threshold ${this.MIN_RELEVANCE_THRESHOLD.TRANSCRIPT})`
-                                    )
-                                }
-                            })
-                        } else if (segments.length > 0) {
-                            // If no matches but transcript exists, check if fallback meets threshold
-                            const firstSegments = segments.slice(0, 5)
-                            const fallbackText = firstSegments.map(s => s.text).join(' ')
-                            const fallbackScore = this.calculateRelevanceScore(query, fallbackText)
-                            
-                            // Only add fallback if it meets minimum threshold
-                            if (fallbackScore >= this.MIN_RELEVANCE_THRESHOLD.TRANSCRIPT) {
-                                logger.debug(
-                                    `No direct matches, but fallback meets threshold for lesson ${lesson.id} (score: ${fallbackScore.toFixed(2)})`
-                                )
-                                results.push({
-                                    type: 'transcript',
-                                    lessonId: lesson.id,
-                                    lessonTitle: lesson.title,
-                                    lessonSlug: lesson.slug,
-                                    courseId: lesson.courseId,
-                                    courseTitle: lesson.course.title,
-                                    courseSlug: lesson.course.slug,
-                                    videoUrl: lesson.videoUrl,
-                                    timestamp: firstSegments[0]?.startTime ? TranscriptParser.secondsToTime(firstSegments[0].startTime) : null,
-                                    startTime: firstSegments[0]?.startTime || null,
-                                    text: fallbackText,
-                                    contextText: fallbackText,
-                                    excerpt: TranscriptParser.getExcerpt(fallbackText, 500),
-                                    highlightedText: fallbackText,
-                                    relevanceScore: fallbackScore,
-                                })
-                            } else {
-                                logger.debug(
-                                    `No matches found and fallback below threshold for lesson ${lesson.id} ` +
-                                    `(score: ${fallbackScore.toFixed(2)} < ${this.MIN_RELEVANCE_THRESHOLD.TRANSCRIPT})`
-                                )
-                            }
-                        }
-                    }
-                } catch (error) {
-                    logger.error(
-                        `Error parsing transcript for lesson ${lesson.id}:`,
-                        error.message,
-                        error.stack
-                    )
-                    // Continue với lesson khác
+                            totalSegments: chunks.length,
+                        },
+                    ]
                 }
             }
 
-            logger.debug(
-                `Transcript search completed. Found ${results.length} results for query: "${query}"`
+            // --- VECTOR SEARCH ---
+            // 1. Generate query embedding
+            const embeddingService = (await import('./embedding.service.js'))
+                .default
+            let queryEmbedding
+            try {
+                // Try to get cached query embedding
+                queryEmbedding =
+                    await redisCacheService.getCachedQueryEmbedding(query)
+                if (!queryEmbedding) {
+                    queryEmbedding =
+                        await embeddingService.generateEmbedding(query)
+                    await redisCacheService.cacheQueryEmbedding(
+                        query,
+                        queryEmbedding,
+                    )
+                }
+            } catch (err) {
+                logger.error(
+                    'Failed to generate query embedding for transcript search:',
+                    err.message,
+                )
+                return [] // Fallback empty if we can't embed the query
+            }
+
+            const embeddingString = `[${queryEmbedding.join(',')}]`
+
+            // 2. Build the exact Lesson / Course filters
+            // We want to restrict the search space as requested.
+            let filterSql = `l.is_published = true`
+
+            if (lessonId) {
+                filterSql += ` AND l.id = ${parseInt(lessonId, 10)}`
+            } else if (courseId) {
+                filterSql += ` AND l.course_id = ${parseInt(courseId, 10)}`
+            } else if (
+                userId &&
+                enrolledCourseIds &&
+                enrolledCourseIds.length > 0
+            ) {
+                filterSql += ` AND l.course_id IN (${enrolledCourseIds.join(', ')})`
+            } else if (userId) {
+                const enrolledCourses = await prisma.enrollment.findMany({
+                    where: { userId, status: 'ACTIVE' },
+                    select: { courseId: true },
+                })
+                const cIds = enrolledCourses.map((e) => e.courseId)
+                if (cIds.length > 0) {
+                    filterSql += ` AND l.course_id IN (${cIds.join(', ')})`
+                } else {
+                    // No active courses to search in
+                    return []
+                }
+            }
+
+            // Similarity threshold
+            // `<=>` is cosine distance, so similarity is `1 - distance`
+            // Example: threshold = 0.5 (means at least moderately similar)
+            const similarityThreshold = 0.5
+
+            // 3. Executing Raw SQL with pgvector
+            // We use raw query because Prisma doesn't officially support pgvector distances natively
+            const results = await prisma.$queryRawUnsafe(
+                `
+                SELECT 
+                    tc.id as "chunkId",
+                    tc.chunk_index as "chunkIndex",
+                    tc.start_time as "startTime",
+                    tc.end_time as "endTime",
+                    tc.text as "text",
+                    tc.summary as "summary",
+                    l.id as "lessonId",
+                    l.title as "lessonTitle",
+                    l.slug as "lessonSlug",
+                    l.video_url as "videoUrl",
+                    c.id as "courseId",
+                    c.title as "courseTitle",
+                    c.slug as "courseSlug",
+                    1 - (tc.embedding <=> $1::vector) as similarity
+                FROM transcript_chunks tc
+                JOIN lessons l ON tc.lesson_id = l.id
+                JOIN courses c ON l.course_id = c.id
+                WHERE ${filterSql}
+                  AND tc.embedding IS NOT NULL
+                  AND (1 - (tc.embedding <=> $1::vector)) >= ${similarityThreshold}
+                ORDER BY tc.embedding <=> $1::vector ASC
+                LIMIT 10
+            `,
+                embeddingString,
             )
 
-            // Sort by relevance
-            // Filter by minimum relevance threshold before returning
-            return results
-                .filter((result) => result.relevanceScore >= this.MIN_RELEVANCE_THRESHOLD.TRANSCRIPT)
-                .sort((a, b) => b.relevanceScore - a.relevanceScore)
+            logger.debug(
+                `Transcript vector search found ${results.length} chunks evaluating query: "${query}"`,
+            )
+
+            // 4. Map DB results to the expected unified format
+            return results.map((row) => {
+                const textContent =
+                    (row.summary ? row.summary + '\n\n' : '') + row.text
+
+                return {
+                    type: 'transcript',
+                    lessonId: row.lessonId,
+                    lessonTitle: row.lessonTitle,
+                    lessonSlug: row.lessonSlug,
+                    courseId: row.courseId,
+                    courseTitle: row.courseTitle,
+                    courseSlug: row.courseSlug,
+                    videoUrl: row.videoUrl,
+                    timestamp: row.startTime
+                        ? TranscriptParser.secondsToTime(row.startTime)
+                        : null,
+                    startTime: row.startTime,
+                    text: row.text,
+                    contextText: textContent,
+                    excerpt: TranscriptParser.getExcerpt(textContent, 500),
+                    highlightedText: textContent,
+                    relevanceScore: parseFloat(row.similarity),
+                }
+            })
         } catch (error) {
-            logger.error('Error searching in transcripts:', error)
+            logger.error('Error in vector transcript search:', error)
             return []
         }
     }
@@ -558,10 +436,18 @@ class KnowledgeBaseService {
                     mode,
                 }
             } catch (error) {
-                logger.error('Error building minimal context for general mode:', error)
+                logger.error(
+                    'Error building minimal context for general mode:',
+                    error,
+                )
                 return {
                     userContext: null,
-                    searchResults: { courses: [], lessons: [], transcripts: [], totalResults: 0 },
+                    searchResults: {
+                        courses: [],
+                        lessons: [],
+                        transcripts: [],
+                        totalResults: 0,
+                    },
                     conversationHistory: [],
                     query,
                     mode,
@@ -570,35 +456,39 @@ class KnowledgeBaseService {
         }
         try {
             // 1. Get user context, enrolled courses, and conversation context (optimize: fetch once)
-            const [userContext, enrolledCoursesData, conversation] = await Promise.all([
-                this.getUserContext(userId),
-                prisma.enrollment.findMany({
-                    where: { userId, status: 'ACTIVE' },
-                    select: { courseId: true },
-                }),
-                conversationId
-                    ? prisma.conversation.findUnique({
-                          where: { id: conversationId },
-                          select: {
-                              lessonId: true,
-                              courseId: true,
-                          },
-                      })
-                    : Promise.resolve(null),
-            ])
+            const [userContext, enrolledCoursesData, conversation] =
+                await Promise.all([
+                    this.getUserContext(userId),
+                    prisma.enrollment.findMany({
+                        where: { userId, status: 'ACTIVE' },
+                        select: { courseId: true },
+                    }),
+                    conversationId
+                        ? prisma.conversation.findUnique({
+                              where: { id: conversationId },
+                              select: {
+                                  lessonId: true,
+                                  courseId: true,
+                              },
+                          })
+                        : Promise.resolve(null),
+                ])
 
-            const enrolledCourseIds = enrolledCoursesData.map((e) => e.courseId).sort()
-            
+            const enrolledCourseIds = enrolledCoursesData
+                .map((e) => e.courseId)
+                .sort()
+
             // In course mode with dynamicLessonId: use only dynamicLessonId for lesson-specific search
             // In general mode: no specific lesson target
             const targetLessonId = mode === 'course' ? dynamicLessonId : null
-            const targetCourseId = conversation?.courseId || userContext.currentCourse?.id
-            
+            const targetCourseId =
+                conversation?.courseId || userContext.currentCourse?.id
+
             logger.debug(
                 `Building context for query: "${query}", conversationId: ${conversationId}, ` +
-                `mode: ${mode}, targetLessonId: ${targetLessonId}, targetCourseId: ${targetCourseId}`
+                    `mode: ${mode}, targetLessonId: ${targetLessonId}, targetCourseId: ${targetCourseId}`,
             )
-            
+
             // Check cache for search results (key: mode + normalized query + context)
             const normalizedQuery = (query || '').toLowerCase().trim()
             const cacheKey =
@@ -608,7 +498,10 @@ class KnowledgeBaseService {
                       ? `course:${normalizedQuery}:lesson:${targetLessonId}`
                       : `general:${normalizedQuery}:${enrolledCourseIds.join(',')}`
             const cached = this.searchCache.get(cacheKey)
-            if (cached && Date.now() - cached.timestamp < this.searchCacheMaxAge) {
+            if (
+                cached &&
+                Date.now() - cached.timestamp < this.searchCacheMaxAge
+            ) {
                 logger.debug(`Using cached search results for query: ${query}`)
                 return {
                     ...cached.context,
@@ -627,108 +520,176 @@ class KnowledgeBaseService {
                 // Advisor mode: Search courses to provide real recommendations
                 // RAG ENABLED: Use vector search (semantic) + keyword search (hybrid)
                 // FALLBACK: Use keyword search only if RAG disabled or unavailable
-                
+
                 // Check if RAG is enabled
                 const useRAG = config.RAG_ENABLED !== false
                 let vectorSearchAvailable = false
-                
+
                 if (useRAG) {
                     try {
                         // Dynamic import to avoid circular dependency
-                        const vectorSearchService = (await import('./vector-search.service.js')).default
-                        vectorSearchAvailable = await vectorSearchService.isAvailable()
-                        
+                        const vectorSearchService = (
+                            await import('./vector-search.service.js')
+                        ).default
+                        vectorSearchAvailable =
+                            await vectorSearchService.isAvailable()
+
                         if (vectorSearchAvailable) {
                             // Try Redis cache first (faster than DB query)
-                            const cachedCourses = await redisCacheService.getCachedAdvisorSearch(query)
+                            const cachedCourses =
+                                await redisCacheService.getCachedAdvisorSearch(
+                                    query,
+                                )
                             if (cachedCourses) {
                                 courses = cachedCourses
-                                logger.debug(`Advisor (RAG): Using Redis cache for query: ${query.substring(0, 50)}`)
+                                logger.debug(
+                                    `Advisor (RAG): Using Redis cache for query: ${query.substring(0, 50)}`,
+                                )
                             } else {
                                 // Use hybrid search (vector + keyword) if enabled
                                 if (config.RAG_HYBRID_SEARCH !== false) {
-                                    logger.debug(`Advisor (RAG Hybrid): Searching with vector + keyword`)
-                                    courses = await vectorSearchService.hybridSearch(query, {
-                                        limit: 8,
-                                        published: false,
-                                    })
+                                    logger.debug(
+                                        `Advisor (RAG Hybrid): Searching with vector + keyword`,
+                                    )
+                                    courses =
+                                        await vectorSearchService.hybridSearch(
+                                            query,
+                                            {
+                                                limit: 8,
+                                                published: false,
+                                            },
+                                        )
                                 } else {
                                     // Pure vector search
-                                    logger.debug(`Advisor (RAG Vector): Searching with vector only`)
-                                    courses = await vectorSearchService.searchCoursesByVector(query, {
-                                        limit: 8,
-                                        status: 'PUBLISHED', // Use uppercase to match database
-                                    })
+                                    logger.debug(
+                                        `Advisor (RAG Vector): Searching with vector only`,
+                                    )
+                                    courses =
+                                        await vectorSearchService.searchCoursesByVector(
+                                            query,
+                                            {
+                                                limit: 8,
+                                                status: 'PUBLISHED', // Use uppercase to match database
+                                            },
+                                        )
                                 }
-                                
+
                                 // Cache results in Redis (async, non-blocking)
                                 if (courses.length > 0) {
-                                    redisCacheService.cacheAdvisorSearch(query, courses).catch((err) => {
-                                        logger.warn('Failed to cache advisor search in Redis', err.message)
-                                    })
+                                    redisCacheService
+                                        .cacheAdvisorSearch(query, courses)
+                                        .catch((err) => {
+                                            logger.warn(
+                                                'Failed to cache advisor search in Redis',
+                                                err.message,
+                                            )
+                                        })
                                 }
-                                
+
                                 // If no results, try fallback to keyword search
-                                if (courses.length === 0 && query && query.trim()) {
-                                    logger.debug(`Advisor (RAG): No vector results, falling back to keyword search`)
-                                    courses = await this.searchCoursesByQuery(query, {
-                                        published: false,
-                                        limit: 8,
-                                        orderBy: ['ratingAvg', 'enrolledCount', 'publishedAt']
-                                    })
+                                if (
+                                    courses.length === 0 &&
+                                    query &&
+                                    query.trim()
+                                ) {
+                                    logger.debug(
+                                        `Advisor (RAG): No vector results, falling back to keyword search`,
+                                    )
+                                    courses = await this.searchCoursesByQuery(
+                                        query,
+                                        {
+                                            published: false,
+                                            limit: 8,
+                                            orderBy: [
+                                                'ratingAvg',
+                                                'enrolledCount',
+                                                'publishedAt',
+                                            ],
+                                        },
+                                    )
                                 }
                             }
                         } else {
-                            logger.warn('RAG enabled but vector search not available (pgvector not installed or no embeddings)')
+                            logger.warn(
+                                'RAG enabled but vector search not available (pgvector not installed or no embeddings)',
+                            )
                         }
                     } catch (error) {
-                        logger.error('Error in RAG search, falling back to keyword search:', error)
+                        logger.error(
+                            'Error in RAG search, falling back to keyword search:',
+                            error,
+                        )
                         vectorSearchAvailable = false
                     }
                 }
-                
+
                 // Fallback to keyword search if RAG disabled or unavailable
                 if (!useRAG || !vectorSearchAvailable || courses.length === 0) {
                     // Try Redis cache first (faster than DB query)
-                    const cachedCourses = await redisCacheService.getCachedAdvisorSearch(query)
+                    const cachedCourses =
+                        await redisCacheService.getCachedAdvisorSearch(query)
                     if (cachedCourses) {
                         courses = cachedCourses
-                        logger.debug(`Advisor (Keyword): Using Redis cache for query: ${query.substring(0, 50)}`)
+                        logger.debug(
+                            `Advisor (Keyword): Using Redis cache for query: ${query.substring(0, 50)}`,
+                        )
                     } else {
                         // Cache miss: query database with keyword search
                         courses = await this.searchCoursesByQuery(query, {
                             published: false, // Show all courses regardless of status for advisor recommendations
                             limit: 8, // Optimized: 8 courses đủ để rank và chọn best 4 (giảm từ 20)
-                            orderBy: ['ratingAvg', 'enrolledCount', 'publishedAt']
+                            orderBy: [
+                                'ratingAvg',
+                                'enrolledCount',
+                                'publishedAt',
+                            ],
                         })
-                        
+
                         // Cache results in Redis (async, non-blocking)
-                        redisCacheService.cacheAdvisorSearch(query, courses).catch((err) => {
-                            logger.warn('Failed to cache advisor search in Redis', err.message)
-                        })
-                        
+                        redisCacheService
+                            .cacheAdvisorSearch(query, courses)
+                            .catch((err) => {
+                                logger.warn(
+                                    'Failed to cache advisor search in Redis',
+                                    err.message,
+                                )
+                            })
+
                         // If search returned no results but user provided a query, try broader search
                         if (courses.length === 0 && query && query.trim()) {
-                            logger.debug(`Advisor search returned 0 results for "${query}", fetching top courses as fallback`)
+                            logger.debug(
+                                `Advisor search returned 0 results for "${query}", fetching top courses as fallback`,
+                            )
                             courses = await this.searchCoursesByQuery('', {
                                 published: false,
                                 limit: 8, // Optimized: giảm từ 20 xuống 8
-                                orderBy: ['ratingAvg', 'enrolledCount', 'publishedAt']
+                                orderBy: [
+                                    'ratingAvg',
+                                    'enrolledCount',
+                                    'publishedAt',
+                                ],
                             })
-                            
+
                             // Cache fallback results too
                             if (courses.length > 0) {
-                                redisCacheService.cacheAdvisorSearch(query, courses).catch((err) => {
-                                    logger.warn('Failed to cache fallback search in Redis', err.message)
-                                })
+                                redisCacheService
+                                    .cacheAdvisorSearch(query, courses)
+                                    .catch((err) => {
+                                        logger.warn(
+                                            'Failed to cache fallback search in Redis',
+                                            err.message,
+                                        )
+                                    })
                             }
                         }
                     }
                 }
-                
+
                 lessons = []
                 transcripts = []
-                logger.debug(`Advisor mode: Found ${courses.length} courses for recommendations (RAG: ${vectorSearchAvailable ? 'enabled' : 'disabled'})`)
+                logger.debug(
+                    `Advisor mode: Found ${courses.length} courses for recommendations (RAG: ${vectorSearchAvailable ? 'enabled' : 'disabled'})`,
+                )
             } else if (mode === 'course' && targetLessonId) {
                 // Restrict to the exact lesson's transcript; searchInTranscripts already
                 // falls back to lesson content/description/title if transcript is missing
@@ -737,7 +698,7 @@ class KnowledgeBaseService {
                     targetLessonId,
                     null,
                     userId,
-                    enrolledCourseIds
+                    enrolledCourseIds,
                 )
                 // No course-level fallback; rely only on lesson transcript + lesson content
             } else {
@@ -748,7 +709,7 @@ class KnowledgeBaseService {
                     targetLessonId,
                     targetCourseId,
                     userId,
-                    enrolledCourseIds
+                    enrolledCourseIds,
                 )
             }
 
@@ -835,7 +796,10 @@ class KnowledgeBaseService {
             const position = textLower.indexOf(queryLower)
             const textLength = textLower.length
             // Càng ở đầu càng cao điểm
-            const positionScore = Math.max(0, 1 - position / Math.max(textLength, 1))
+            const positionScore = Math.max(
+                0,
+                1 - position / Math.max(textLength, 1),
+            )
             return 0.9 + positionScore * 0.1
         }
 
@@ -844,24 +808,26 @@ class KnowledgeBaseService {
         if (keywords.length === 0) return 0.3 // No meaningful keywords
 
         // Check if all keywords appear
-        const allKeywordsMatch = keywords.every(keyword =>
-            textLower.includes(keyword.toLowerCase())
+        const allKeywordsMatch = keywords.every((keyword) =>
+            textLower.includes(keyword.toLowerCase()),
         )
 
         if (allKeywordsMatch) {
             // Check keyword proximity (keywords close together = higher score)
             const keywordPositions = keywords
-                .map(keyword => textLower.indexOf(keyword.toLowerCase()))
-                .filter(pos => pos !== -1)
+                .map((keyword) => textLower.indexOf(keyword.toLowerCase()))
+                .filter((pos) => pos !== -1)
                 .sort((a, b) => a - b)
 
             if (keywordPositions.length === keywords.length) {
                 // Calculate average distance between keywords
                 let totalDistance = 0
                 for (let i = 1; i < keywordPositions.length; i++) {
-                    totalDistance += keywordPositions[i] - keywordPositions[i - 1]
+                    totalDistance +=
+                        keywordPositions[i] - keywordPositions[i - 1]
                 }
-                const avgDistance = totalDistance / Math.max(keywordPositions.length - 1, 1)
+                const avgDistance =
+                    totalDistance / Math.max(keywordPositions.length - 1, 1)
                 const proximityScore = Math.max(0, 1 - avgDistance / 100) // Closer = better
                 return 0.7 + proximityScore * 0.2
             }
@@ -870,18 +836,19 @@ class KnowledgeBaseService {
 
         // 3. Partial keyword match → medium score (0.3-0.7)
         const matchedKeywords = keywords.filter((keyword) =>
-            textLower.includes(keyword.toLowerCase())
+            textLower.includes(keyword.toLowerCase()),
         )
         const matchRatio = matchedKeywords.length / keywords.length
 
         // Bonus for matching important keywords (longer keywords)
-        const importantKeywords = keywords.filter(k => k.length > 4)
-        const importantMatches = importantKeywords.filter(k =>
-            textLower.includes(k.toLowerCase())
+        const importantKeywords = keywords.filter((k) => k.length > 4)
+        const importantMatches = importantKeywords.filter((k) =>
+            textLower.includes(k.toLowerCase()),
         )
-        const importantMatchRatio = importantKeywords.length > 0
-            ? importantMatches.length / importantKeywords.length
-            : 0
+        const importantMatchRatio =
+            importantKeywords.length > 0
+                ? importantMatches.length / importantKeywords.length
+                : 0
 
         // Weighted score: base match ratio + important keyword bonus
         const baseScore = matchRatio * 0.5
@@ -901,16 +868,87 @@ class KnowledgeBaseService {
         // Extended stopwords list (Vietnamese + English)
         const stopwords = [
             // Vietnamese
-            'là', 'gì', 'như', 'thế', 'nào', 'của', 'cho', 'với', 'về', 'từ',
-            'trong', 'để', 'và', 'hoặc', 'nhưng', 'mà', 'có', 'không', 'được',
-            'bạn', 'tôi', 'anh', 'chị', 'em', 'ông', 'bà', 'cô', 'thầy',
-            'này', 'đó', 'đây', 'kia', 'một', 'hai', 'ba', 'nhiều', 'ít',
+            'là',
+            'gì',
+            'như',
+            'thế',
+            'nào',
+            'của',
+            'cho',
+            'với',
+            'về',
+            'từ',
+            'trong',
+            'để',
+            'và',
+            'hoặc',
+            'nhưng',
+            'mà',
+            'có',
+            'không',
+            'được',
+            'bạn',
+            'tôi',
+            'anh',
+            'chị',
+            'em',
+            'ông',
+            'bà',
+            'cô',
+            'thầy',
+            'này',
+            'đó',
+            'đây',
+            'kia',
+            'một',
+            'hai',
+            'ba',
+            'nhiều',
+            'ít',
             // English
-            'the', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
-            'what', 'how', 'when', 'where', 'why', 'who', 'which',
-            'a', 'an', 'and', 'or', 'but', 'if', 'of', 'to', 'for',
-            'with', 'from', 'by', 'at', 'in', 'on', 'up', 'down',
-            'this', 'that', 'these', 'those', 'i', 'you', 'he', 'she', 'it', 'we', 'they'
+            'the',
+            'is',
+            'are',
+            'was',
+            'were',
+            'be',
+            'been',
+            'being',
+            'what',
+            'how',
+            'when',
+            'where',
+            'why',
+            'who',
+            'which',
+            'a',
+            'an',
+            'and',
+            'or',
+            'but',
+            'if',
+            'of',
+            'to',
+            'for',
+            'with',
+            'from',
+            'by',
+            'at',
+            'in',
+            'on',
+            'up',
+            'down',
+            'this',
+            'that',
+            'these',
+            'those',
+            'i',
+            'you',
+            'he',
+            'she',
+            'it',
+            'we',
+            'they',
         ]
 
         // Remove punctuation and split
@@ -920,9 +958,11 @@ class KnowledgeBaseService {
             .split(/\s+/)
             .filter((word) => {
                 // Filter: length > 2, not stopword, not number only
-                return word.length > 2 && 
-                       !stopwords.includes(word) && 
-                       !/^\d+$/.test(word)
+                return (
+                    word.length > 2 &&
+                    !stopwords.includes(word) &&
+                    !/^\d+$/.test(word)
+                )
             })
 
         // Remove duplicates while preserving order
@@ -951,10 +991,10 @@ class KnowledgeBaseService {
             if (!segments || segments.length === 0) {
                 return ''
             }
-            
+
             return segments
                 .slice(0, maxSegments)
-                .map(seg => seg.text)
+                .map((seg) => seg.text)
                 .join(' ')
         } catch (error) {
             logger.warn('Failed to get transcript text:', error)
@@ -974,9 +1014,9 @@ class KnowledgeBaseService {
             if (!segments || segments.length === 0) {
                 return ''
             }
-            
+
             // Return all segments (no limit)
-            return segments.map(seg => seg.text).join(' ')
+            return segments.map((seg) => seg.text).join(' ')
         } catch (error) {
             logger.warn('Failed to get full transcript text:', error)
             return ''
@@ -1000,14 +1040,14 @@ class KnowledgeBaseService {
 
             // Nếu số segments ít hơn maxSegments, lấy tất cả
             if (segments.length <= maxSegments) {
-                return segments.map(seg => seg.text).join(' ')
+                return segments.map((seg) => seg.text).join(' ')
             }
 
             // Lấy segments cách đều nhau để đại diện cho toàn bộ transcript
             // Ví dụ: 100 segments, maxSegments=20 → lấy segments 0, 5, 10, 15, 20, ..., 95
             const step = Math.floor(segments.length / maxSegments)
             const sampledSegments = []
-            
+
             for (let i = 0; i < segments.length; i += step) {
                 sampledSegments.push(segments[i])
                 if (sampledSegments.length >= maxSegments) break
@@ -1017,11 +1057,14 @@ class KnowledgeBaseService {
             if (sampledSegments[0] !== segments[0]) {
                 sampledSegments.unshift(segments[0])
             }
-            if (sampledSegments[sampledSegments.length - 1] !== segments[segments.length - 1]) {
+            if (
+                sampledSegments[sampledSegments.length - 1] !==
+                segments[segments.length - 1]
+            ) {
                 sampledSegments.push(segments[segments.length - 1])
             }
 
-            return sampledSegments.map(seg => seg.text).join(' ')
+            return sampledSegments.map((seg) => seg.text).join(' ')
         } catch (error) {
             logger.warn('Failed to get representative transcript text:', error)
             return ''
@@ -1042,22 +1085,77 @@ class KnowledgeBaseService {
         if (!keywords || keywords.length === 0) return keywords
 
         const categorySynonyms = {
-            'web': ['web', 'lập trình web', 'web development', 'website', 'frontend', 'backend', 'full stack', 'fullstack'],
-            'mobile': ['mobile', 'di động', 'app', 'application', 'ios', 'android', 'flutter', 'react native'],
-            'data': ['data', 'dữ liệu', 'data science', 'big data', 'analytics', 'machine learning', 'ai'],
-            'ai': ['ai', 'artificial intelligence', 'trí tuệ nhân tạo', 'machine learning', 'deep learning', 'neural network'],
-            'game': ['game', 'trò chơi', 'gaming', 'unity', 'game development', 'game design'],
-            'cybersecurity': ['security', 'bảo mật', 'hacking', 'ethical hacking', 'penetration testing', 'cybersecurity'],
+            web: [
+                'web',
+                'lập trình web',
+                'web development',
+                'website',
+                'frontend',
+                'backend',
+                'full stack',
+                'fullstack',
+            ],
+            mobile: [
+                'mobile',
+                'di động',
+                'app',
+                'application',
+                'ios',
+                'android',
+                'flutter',
+                'react native',
+            ],
+            data: [
+                'data',
+                'dữ liệu',
+                'data science',
+                'big data',
+                'analytics',
+                'machine learning',
+                'ai',
+            ],
+            ai: [
+                'ai',
+                'artificial intelligence',
+                'trí tuệ nhân tạo',
+                'machine learning',
+                'deep learning',
+                'neural network',
+            ],
+            game: [
+                'game',
+                'trò chơi',
+                'gaming',
+                'unity',
+                'game development',
+                'game design',
+            ],
+            cybersecurity: [
+                'security',
+                'bảo mật',
+                'hacking',
+                'ethical hacking',
+                'penetration testing',
+                'cybersecurity',
+            ],
         }
 
         const expanded = [...keywords]
-        
+
         for (const keyword of keywords) {
             const keywordLower = keyword.toLowerCase()
-            for (const [category, synonyms] of Object.entries(categorySynonyms)) {
-                if (synonyms.some(syn => keywordLower.includes(syn) || syn.includes(keywordLower))) {
+            for (const [category, synonyms] of Object.entries(
+                categorySynonyms,
+            )) {
+                if (
+                    synonyms.some(
+                        (syn) =>
+                            keywordLower.includes(syn) ||
+                            syn.includes(keywordLower),
+                    )
+                ) {
                     // Add all synonyms for this category
-                    synonyms.forEach(syn => {
+                    synonyms.forEach((syn) => {
                         if (!expanded.includes(syn) && syn.length >= 3) {
                             expanded.push(syn)
                         }
@@ -1079,31 +1177,61 @@ class KnowledgeBaseService {
         if (!query || query.trim().length === 0) return null
 
         const queryLower = query.toLowerCase()
-        
+
         // Level keywords mapping
         const levelKeywords = {
-            'BEGINNER': [
-                'mới bắt đầu', 'mới học', 'chưa biết', 'chưa học', 'chưa có kinh nghiệm',
-                'cơ bản', 'basic', 'beginner', 'starter', 'người mới',
-                'từ đầu', 'từ zero', 'zero to hero', 'nhập môn', 'khởi đầu'
+            BEGINNER: [
+                'mới bắt đầu',
+                'mới học',
+                'chưa biết',
+                'chưa học',
+                'chưa có kinh nghiệm',
+                'cơ bản',
+                'basic',
+                'beginner',
+                'starter',
+                'người mới',
+                'từ đầu',
+                'từ zero',
+                'zero to hero',
+                'nhập môn',
+                'khởi đầu',
             ],
-            'INTERMEDIATE': [
-                'trung cấp', 'có kinh nghiệm', 'đã biết', 'đã học',
-                'intermediate', 'nâng cao cơ bản', 'cải thiện', 'improve',
-                'nâng cao kỹ năng', 'học thêm', 'mở rộng'
+            INTERMEDIATE: [
+                'trung cấp',
+                'có kinh nghiệm',
+                'đã biết',
+                'đã học',
+                'intermediate',
+                'nâng cao cơ bản',
+                'cải thiện',
+                'improve',
+                'nâng cao kỹ năng',
+                'học thêm',
+                'mở rộng',
             ],
-            'ADVANCED': [
-                'nâng cao', 'chuyên sâu', 'expert', 'advanced', 'pro',
-                'cao cấp', 'master', 'professional', 'deep dive',
-                'chuyên nghiệp', 'thành thạo'
-            ]
+            ADVANCED: [
+                'nâng cao',
+                'chuyên sâu',
+                'expert',
+                'advanced',
+                'pro',
+                'cao cấp',
+                'master',
+                'professional',
+                'deep dive',
+                'chuyên nghiệp',
+                'thành thạo',
+            ],
         }
 
         // Check for level keywords in query
         for (const [level, keywords] of Object.entries(levelKeywords)) {
             for (const keyword of keywords) {
                 if (queryLower.includes(keyword)) {
-                    logger.debug(`Detected level "${level}" from query: "${query}" (keyword: "${keyword}")`)
+                    logger.debug(
+                        `Detected level "${level}" from query: "${query}" (keyword: "${keyword}")`,
+                    )
                     return level
                 }
             }
@@ -1116,15 +1244,58 @@ class KnowledgeBaseService {
         if (!query || query.trim().length === 0) return []
 
         const stopwords = new Set([
-            'hoc', 'học', 'muon', 'muốn', 'toi', 'tôi', 'ban', 'bạn',
-            'lam', 'làm', 'viec', 'việc', 'can', 'cần', 'gi', 'gì',
-            'the', 'thế', 'nào', 'phu', 'phù', 'hop', 'hợp',
-            'de', 'để', 've', 'về', 'khoa', 'khóa', 'lop', 'lớp',
-            'co', 'có', 'coi', 'xem', 'camon', 'cảm', 'cảm ơn', 'on', 'ơn',
+            'hoc',
+            'học',
+            'muon',
+            'muốn',
+            'toi',
+            'tôi',
+            'ban',
+            'bạn',
+            'lam',
+            'làm',
+            'viec',
+            'việc',
+            'can',
+            'cần',
+            'gi',
+            'gì',
+            'the',
+            'thế',
+            'nào',
+            'phu',
+            'phù',
+            'hop',
+            'hợp',
+            'de',
+            'để',
+            've',
+            'về',
+            'khoa',
+            'khóa',
+            'lop',
+            'lớp',
+            'co',
+            'có',
+            'coi',
+            'xem',
+            'camon',
+            'cảm',
+            'cảm ơn',
+            'on',
+            'ơn',
         ])
 
         const allowShortKeywords = new Set([
-            'ai', 'js', 'go', 'c', 'c++', 'c#', 'ui', 'ux', 'sql',
+            'ai',
+            'js',
+            'go',
+            'c',
+            'c++',
+            'c#',
+            'ui',
+            'ux',
+            'sql',
         ])
 
         return query
@@ -1134,7 +1305,7 @@ class KnowledgeBaseService {
             .filter(
                 (w) =>
                     (w.length >= 3 || allowShortKeywords.has(w)) &&
-                    !stopwords.has(w)
+                    !stopwords.has(w),
             )
     }
 
@@ -1147,16 +1318,20 @@ class KnowledgeBaseService {
      */
     _scoreCourse(course, keywords = [], detectedLevel = null) {
         // Include category, tags, level in scoring text
-        const tagsText = course.courseTags?.map(ct => ct.tag?.name || ct.tag).filter(Boolean).join(' ') || ''
+        const tagsText =
+            course.courseTags
+                ?.map((ct) => ct.tag?.name || ct.tag)
+                .filter(Boolean)
+                .join(' ') || ''
         const categoryName = course.category?.name || ''
-        
+
         const text = [
             course.title || '',
             course.shortDescription || '',
             course.description || '',
             course.whatYouLearn || '',
-            categoryName,        // ✅ THÊM: Category
-            tagsText,           // ✅ THÊM: Tags
+            categoryName, // ✅ THÊM: Category
+            tagsText, // ✅ THÊM: Tags
             course.level || '', // ✅ THÊM: Level
         ]
             .join(' ')
@@ -1167,7 +1342,7 @@ class KnowledgeBaseService {
             keywords.length > 0
                 ? keywords.reduce(
                       (acc, kw) => acc + (text.includes(kw) ? 1 : 0),
-                      0
+                      0,
                   )
                 : 0
 
@@ -1175,16 +1350,16 @@ class KnowledgeBaseService {
         let levelBoost = 0
         if (detectedLevel && course.level === detectedLevel) {
             levelBoost = 3.0 // Strong boost for level match
-            logger.debug(`Level match boost: course "${course.title}" (${course.level}) matches query level (${detectedLevel})`)
+            logger.debug(
+                `Level match boost: course "${course.title}" (${course.level}) matches query level (${detectedLevel})`,
+            )
         } else if (detectedLevel) {
             // Small penalty for level mismatch (but not too harsh)
             levelBoost = -0.5
         }
 
         // Chất lượng: rating và độ phổ biến
-        const ratingScore = course.ratingAvg
-            ? Number(course.ratingAvg) / 5
-            : 0
+        const ratingScore = course.ratingAvg ? Number(course.ratingAvg) / 5 : 0
         const popularityScore = Math.log(1 + (course.enrolledCount || 0)) / 10
 
         // Độ mới: publishedAt gần hiện tại hơn → điểm cao hơn (simple decay)
@@ -1200,7 +1375,7 @@ class KnowledgeBaseService {
         // Trọng số đơn giản, có thể tinh chỉnh sau
         return (
             keywordHits * 2 + // ưu tiên khớp từ khóa
-            levelBoost +      // ✅ THÊM: Level matching boost/penalty
+            levelBoost + // ✅ THÊM: Level matching boost/penalty
             ratingScore * 1.5 +
             popularityScore * 1.0 +
             freshnessScore * 0.5
@@ -1225,52 +1400,133 @@ class KnowledgeBaseService {
 
             // ✅ THÊM: Detect level from query for better matching (used in scoring, not filtering)
             const detectedLevel = this._detectLevelFromQuery(query)
-            
+
             // Search in title, description, shortDescription if query provided
             // OPTIMIZED: Extract keywords instead of using full query
             if (query && query.trim()) {
                 let keywords = this._extractKeywords(query)
-                
+
                 // ✅ THÊM: Expand keywords with category synonyms for better matching
                 keywords = this._expandCategoryKeywords(keywords)
-                
+
                 if (keywords.length > 0) {
                     // Search with each keyword (OR logic - course matches any keyword)
                     // This allows "Tôi muốn học Python" → extract "python" → match "Python Advanced"
-                    where.OR = keywords.flatMap(keyword => [
+                    where.OR = keywords.flatMap((keyword) => [
                         { title: { contains: keyword, mode: 'insensitive' } },
-                        { shortDescription: { contains: keyword, mode: 'insensitive' } },
-                        { description: { contains: keyword, mode: 'insensitive' } },
-                        { whatYouLearn: { contains: keyword, mode: 'insensitive' } },
-                        { category: { name: { contains: keyword, mode: 'insensitive' } } }, // ✅ THÊM: Category
-                        { courseTags: { some: { tag: { name: { contains: keyword, mode: 'insensitive' } } } } }, // ✅ THÊM: Tags
+                        {
+                            shortDescription: {
+                                contains: keyword,
+                                mode: 'insensitive',
+                            },
+                        },
+                        {
+                            description: {
+                                contains: keyword,
+                                mode: 'insensitive',
+                            },
+                        },
+                        {
+                            whatYouLearn: {
+                                contains: keyword,
+                                mode: 'insensitive',
+                            },
+                        },
+                        {
+                            category: {
+                                name: {
+                                    contains: keyword,
+                                    mode: 'insensitive',
+                                },
+                            },
+                        }, // ✅ THÊM: Category
+                        {
+                            courseTags: {
+                                some: {
+                                    tag: {
+                                        name: {
+                                            contains: keyword,
+                                            mode: 'insensitive',
+                                        },
+                                    },
+                                },
+                            },
+                        }, // ✅ THÊM: Tags
                         { level: { contains: keyword, mode: 'insensitive' } }, // ✅ THÊM: Level
                     ])
-                    
-                    logger.debug(`Extracted keywords from query "${query}": ${keywords.join(', ')}`)
+
+                    logger.debug(
+                        `Extracted keywords from query "${query}": ${keywords.join(', ')}`,
+                    )
                 } else {
                     // Fallback: use full query if no keywords extracted
                     const searchTerm = query.toLowerCase().trim()
                     where.OR = [
-                        { title: { contains: searchTerm, mode: 'insensitive' } },
-                        { shortDescription: { contains: searchTerm, mode: 'insensitive' } },
-                        { description: { contains: searchTerm, mode: 'insensitive' } },
-                        { whatYouLearn: { contains: searchTerm, mode: 'insensitive' } },
-                        { category: { name: { contains: searchTerm, mode: 'insensitive' } } }, // ✅ THÊM: Category
-                        { courseTags: { some: { tag: { name: { contains: searchTerm, mode: 'insensitive' } } } } }, // ✅ THÊM: Tags
-                        { level: { contains: searchTerm, mode: 'insensitive' } }, // ✅ THÊM: Level
+                        {
+                            title: {
+                                contains: searchTerm,
+                                mode: 'insensitive',
+                            },
+                        },
+                        {
+                            shortDescription: {
+                                contains: searchTerm,
+                                mode: 'insensitive',
+                            },
+                        },
+                        {
+                            description: {
+                                contains: searchTerm,
+                                mode: 'insensitive',
+                            },
+                        },
+                        {
+                            whatYouLearn: {
+                                contains: searchTerm,
+                                mode: 'insensitive',
+                            },
+                        },
+                        {
+                            category: {
+                                name: {
+                                    contains: searchTerm,
+                                    mode: 'insensitive',
+                                },
+                            },
+                        }, // ✅ THÊM: Category
+                        {
+                            courseTags: {
+                                some: {
+                                    tag: {
+                                        name: {
+                                            contains: searchTerm,
+                                            mode: 'insensitive',
+                                        },
+                                    },
+                                },
+                            },
+                        }, // ✅ THÊM: Tags
+                        {
+                            level: {
+                                contains: searchTerm,
+                                mode: 'insensitive',
+                            },
+                        }, // ✅ THÊM: Level
                     ]
                 }
             }
 
-            logger.debug(`Searching courses with query="${query}", where=${JSON.stringify(where)}`)
+            logger.debug(
+                `Searching courses with query="${query}", where=${JSON.stringify(where)}`,
+            )
 
             // Build orderBy clause (default: rating desc, enrolledCount desc, publishedAt desc)
             let orderByClause = []
             if (orderBy.length > 0) {
-                orderByClause = orderBy.map(field => {
+                orderByClause = orderBy.map((field) => {
                     if (field === 'ratingAvg') return { ratingAvg: 'desc' }
-                    if (field === 'enrolledCount') return { enrolledCount: 'desc' }
+                    if (field === 'enrolledCount')
+                        return { enrolledCount: 'desc' }
                     if (field === 'publishedAt') return { publishedAt: 'desc' }
                     return { [field]: 'desc' }
                 })
@@ -1310,14 +1566,16 @@ class KnowledgeBaseService {
                     },
                     publishedAt: true,
                     whatYouLearn: true,
-                    category: {              // ✅ THÊM: Category cho scoring
+                    category: {
+                        // ✅ THÊM: Category cho scoring
                         select: {
                             id: true,
                             name: true,
                             description: true,
                         },
                     },
-                    courseTags: {            // ✅ THÊM: Tags cho scoring
+                    courseTags: {
+                        // ✅ THÊM: Tags cho scoring
                         select: {
                             tag: {
                                 select: {
@@ -1345,14 +1603,14 @@ class KnowledgeBaseService {
                 .map((item) => item.course)
 
             logger.info(
-                `Advisor search: Found ${courses.length} courses, ranked top=${ranked.length} for query="${query}"`
+                `Advisor search: Found ${courses.length} courses, ranked top=${ranked.length} for query="${query}"`,
             )
             if (ranked.length > 0) {
                 logger.debug(
                     `Top ranked: ${ranked
                         .slice(0, 3)
                         .map((c) => c.title)
-                        .join(', ')}`
+                        .join(', ')}`,
                 )
             }
             return ranked

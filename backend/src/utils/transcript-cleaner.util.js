@@ -25,12 +25,20 @@ class TranscriptCleaner {
             const mergedSegments = []
             let currentMerged = null
 
-            for (const seg of normalizedSegments) {
+            for (let i = 0; i < normalizedSegments.length; i++) {
+                const seg = normalizedSegments[i]
+
                 if (!currentMerged) {
-                    currentMerged = { ...seg }
-                    // Ensure text is trimmed
-                    currentMerged.text = currentMerged.text.trim()
-                    continue
+                    currentMerged = {
+                        text: seg.text.trim(),
+                        startTime:
+                            seg.startTime !== undefined
+                                ? seg.startTime
+                                : seg.start,
+                        endTime:
+                            seg.endTime !== undefined ? seg.endTime : seg.end,
+                    }
+                    continue // Start a new merged segment
                 }
 
                 // Kiểm tra xem segment trước đó có kết thúc bằng dấu câu kết thúc câu không
@@ -43,12 +51,22 @@ class TranscriptCleaner {
 
                 if (!endsWithPunctuation && isShort) {
                     currentMerged.text = `${currentMerged.text} ${seg.text.trim()}`
-                    currentMerged.endTime = seg.endTime
+                    currentMerged.endTime =
+                        seg.endTime !== undefined ? seg.endTime : seg.end
                 } else {
-                    // Đã thành 1 câu hoàn chỉnh
+                    // Đã thành 1 câu hoàn chỉnh, hoặc không nên gộp
+                    // Push the current merged segment
                     mergedSegments.push(currentMerged)
-                    currentMerged = { ...seg }
-                    currentMerged.text = currentMerged.text.trim()
+                    // Start a new merged segment with the current 'seg'
+                    currentMerged = {
+                        text: seg.text.trim(),
+                        startTime:
+                            seg.startTime !== undefined
+                                ? seg.startTime
+                                : seg.start,
+                        endTime:
+                            seg.endTime !== undefined ? seg.endTime : seg.end,
+                    }
                 }
             }
 
