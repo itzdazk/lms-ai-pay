@@ -21,17 +21,23 @@ class VectorSearchService {
 
         try {
             // ✅ THÊM: Try to get cached embedding first (performance optimization)
-            let queryEmbedding = await redisCacheService.getCachedQueryEmbedding(query)
-            
+            let queryEmbedding =
+                await redisCacheService.getCachedQueryEmbedding(query)
+
             if (!queryEmbedding) {
                 // 1. Generate embedding for query if not cached
                 queryEmbedding = await embeddingService.generateEmbedding(query)
                 // Cache it for future use
-                await redisCacheService.cacheQueryEmbedding(query, queryEmbedding)
+                await redisCacheService.cacheQueryEmbedding(
+                    query,
+                    queryEmbedding,
+                )
             } else {
-                logger.debug(`Using cached embedding for query: "${query.substring(0, 50)}"`)
+                logger.debug(
+                    `Using cached embedding for query: "${query.substring(0, 50)}"`,
+                )
             }
-            
+
             const dimensions = embeddingService.getDimensions()
 
             // 2. Convert to PostgreSQL array format
@@ -86,7 +92,7 @@ class VectorSearchService {
             `
 
             logger.info(
-                `Vector search: Found ${courses.length} courses for query: "${query.substring(0, 50)}" (threshold: ${threshold})`
+                `Vector search: Found ${courses.length} courses for query: "${query.substring(0, 50)}" (threshold: ${threshold})`,
             )
 
             // Convert Decimal to Number and format results
@@ -109,7 +115,7 @@ class VectorSearchService {
                 error.message?.includes('operator does not exist')
             ) {
                 logger.warn(
-                    'Vector search failed - pgvector may not be installed or embedding column missing'
+                    'Vector search failed - pgvector may not be installed or embedding column missing',
                 )
                 return []
             }
@@ -140,15 +146,24 @@ class VectorSearchService {
             // ✅ TỐI ƯU: Tăng limit để có đủ courses sau khi combine (fix issue: hybrid chỉ tìm được 4 courses)
             const searchLimit = Math.max(limit * 3, 20) // Tăng từ 2x lên 3x để có đủ courses
             const [vectorResults, keywordResults] = await Promise.all([
-                this.searchCoursesByVector(query, { ...options, limit: searchLimit }), // Get more for ranking
+                this.searchCoursesByVector(query, {
+                    ...options,
+                    limit: searchLimit,
+                }), // Get more for ranking
                 knowledgeBaseService.searchCoursesByQuery(query, {
                     published: false,
                     limit: searchLimit,
                 }),
             ])
 
+            if (vectorResults.length === 0 && keywordResults.length > 0) {
+                logger.warn(
+                    `[Hybrid Search Alert] Vector Search trả về 0 kết quả cho Query: "${query}". Hệ thống đã Fallback 100% sang Keyword Search. Vui lòng kiểm tra lại quá trình sinh Embeddings cho khóa học!`,
+                )
+            }
+
             logger.debug(
-                `Hybrid search: Vector=${vectorResults.length} results, Keyword=${keywordResults.length} results`
+                `Hybrid search: Vector=${vectorResults.length} results, Keyword=${keywordResults.length} results`,
             )
 
             // Combine and re-rank results
@@ -158,7 +173,7 @@ class VectorSearchService {
                 keywordResults,
                 vectorWeight,
                 keywordWeight,
-                Math.max(limit, 8) // Đảm bảo có ít nhất 8 courses để chọn top limit
+                Math.max(limit, 8), // Đảm bảo có ít nhất 8 courses để chọn top limit
             )
 
             return combined
@@ -173,15 +188,22 @@ class VectorSearchService {
      * Combine vector and keyword results with weighted scoring
      * @private
      */
-    _combineResults(vectorResults, keywordResults, vectorWeight, keywordWeight, limit) {
+    _combineResults(
+        vectorResults,
+        keywordResults,
+        vectorWeight,
+        keywordWeight,
+        limit,
+    ) {
         const courseMap = new Map()
 
         // Add vector results with normalized score
         const maxVectorScore = vectorResults.length > 0 ? 1.0 : 1.0
         vectorResults.forEach((course, index) => {
             // Use similarity score from vector search, normalized by position
-            const positionPenalty = index / vectorResults.length * 0.1 // Small penalty for lower rank
-            const score = (course.similarity || (1 - positionPenalty)) * vectorWeight
+            const positionPenalty = (index / vectorResults.length) * 0.1 // Small penalty for lower rank
+            const score =
+                (course.similarity || 1 - positionPenalty) * vectorWeight
             courseMap.set(course.id, {
                 course,
                 vectorScore: score,
@@ -192,7 +214,7 @@ class VectorSearchService {
 
         // Add keyword results with normalized score
         keywordResults.forEach((course, index) => {
-            const positionPenalty = index / keywordResults.length * 0.1
+            const positionPenalty = (index / keywordResults.length) * 0.1
             const score = (1 - positionPenalty) * keywordWeight
             const existing = courseMap.get(course.id)
             if (existing) {
@@ -218,7 +240,7 @@ class VectorSearchService {
             .slice(0, limit)
 
         logger.debug(
-            `Hybrid search: Combined ${combined.length} results (top score: ${combined[0]?.finalScore?.toFixed(3)})`
+            `Hybrid search: Combined ${combined.length} results (top score: ${combined[0]?.finalScore?.toFixed(3)})`,
         )
 
         return combined

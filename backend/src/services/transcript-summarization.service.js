@@ -158,9 +158,10 @@ Nhiệm vụ của bạn: Tóm tắt đoạn Transcript (đã được cắt the
                         )
                     } catch (embError) {
                         logger.warn(
-                            `Failed fallback embedding for chunk ${chunk.index}:`,
+                            `Failed fallback embedding for chunk ${chunk.index}, throwing error to retry job:`,
                             embError.message,
                         )
+                        throw embError // THÉM DÒNG NÀY ĐỂ BULLMQ RETRY
                     }
 
                     processedCount++

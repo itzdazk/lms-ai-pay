@@ -128,7 +128,7 @@ class KnowledgeBaseService {
                 lessonId
             ) {
                 const chunks = await prisma.transcriptChunk.findMany({
-                    where: { lessonId },
+                    where: { lessonId: parseInt(lessonId, 10) },
                     orderBy: { chunkIndex: 'asc' },
                 })
 
@@ -142,7 +142,7 @@ class KnowledgeBaseService {
                             : fullTranscriptText
 
                     const lesson = await prisma.lesson.findUnique({
-                        where: { id: lessonId },
+                        where: { id: parseInt(lessonId, 10) },
                         include: { course: true },
                     })
 
@@ -234,7 +234,7 @@ class KnowledgeBaseService {
 
             // 3. Executing Raw SQL with pgvector
             // We use raw query because Prisma doesn't officially support pgvector distances natively
-            const results = await prisma.$queryRawUnsafe(
+            let results = await prisma.$queryRawUnsafe(
                 `
                 SELECT 
                     tc.id as "chunkId",
@@ -262,6 +262,123 @@ class KnowledgeBaseService {
             `,
                 embeddingString,
             )
+
+            // FALLBACK LEGACY TRANSCRIPT: If Vector search returned 0 AND we have lessonId,
+            // try to fetch from old JSON/SRT formats
+            if (results.length === 0 && lessonId) {
+                const lessonData = await prisma.lesson.findUnique({
+                    where: { id: parseInt(lessonId, 10) },
+                    include: { course: true },
+                })
+
+                if (
+                    lessonData &&
+                    (lessonData.transcriptJsonUrl || lessonData.transcriptUrl)
+                ) {
+                    logger.debug(
+                        `No vector chunks found, falling back to legacy transcript for lesson ${lessonId}`,
+                    )
+                    try {
+                        const legacyUrlPath =
+                            lessonData.transcriptJsonUrl ||
+                            lessonData.transcriptUrl
+                        const absolutePath = path.isAbsolute(legacyUrlPath)
+                            ? legacyUrlPath
+                            : path.join(process.cwd(), legacyUrlPath)
+
+                        const rawSegments =
+                            await this._getCachedTranscript(absolutePath)
+                        if (rawSegments && rawSegments.length > 0) {
+                            const fullTranscriptText = rawSegments
+                                .map((s) => s.text)
+                                .join(' ')
+
+                            if (
+                                isAskingForFullTranscript ||
+                                isAskingWhatLearned
+                            ) {
+                                const transcriptPreview =
+                                    fullTranscriptText.length > 2000
+                                        ? fullTranscriptText.substring(
+                                              0,
+                                              2000,
+                                          ) + '...'
+                                        : fullTranscriptText
+
+                                return [
+                                    {
+                                        type: 'transcript',
+                                        lessonId: lessonData.id,
+                                        lessonTitle: lessonData.title,
+                                        lessonSlug: lessonData.slug,
+                                        courseId: lessonData.courseId,
+                                        courseTitle: lessonData.course?.title,
+                                        courseSlug: lessonData.course?.slug,
+                                        videoUrl: lessonData.videoUrl,
+                                        timestamp:
+                                            TranscriptParser.secondsToTime(
+                                                rawSegments[0]?.startTime || 0,
+                                            ),
+                                        startTime:
+                                            rawSegments[0]?.startTime || 0,
+                                        text: fullTranscriptText,
+                                        contextText: fullTranscriptText,
+                                        excerpt: transcriptPreview,
+                                        highlightedText: fullTranscriptText,
+                                        relevanceScore: 1.0,
+                                        isFullTranscript: true,
+                                        totalSegments: rawSegments.length,
+                                    },
+                                ]
+                            } else {
+                                // Basic Keyword Search for legacy segments
+                                const queryWords = query
+                                    .toLowerCase()
+                                    .split(/\s+/)
+                                    .filter((w) => w.length > 2)
+
+                                const scoredSegments = rawSegments
+                                    .map((seg) => {
+                                        let score = 0
+                                        const textLower = seg.text.toLowerCase()
+                                        queryWords.forEach((w) => {
+                                            if (textLower.includes(w))
+                                                score += 0.2
+                                        })
+                                        return { ...seg, score }
+                                    })
+                                    .filter((seg) => seg.score > 0)
+                                    .sort((a, b) => b.score - a.score)
+                                    .slice(0, 5)
+
+                                if (scoredSegments.length > 0) {
+                                    // Map them to mimic vector search results
+                                    results = scoredSegments.map((seg) => ({
+                                        lessonId: lessonData.id,
+                                        lessonTitle: lessonData.title,
+                                        lessonSlug: lessonData.slug,
+                                        courseId: lessonData.courseId,
+                                        courseTitle: lessonData.course?.title,
+                                        courseSlug: lessonData.course?.slug,
+                                        videoUrl: lessonData.videoUrl,
+                                        startTime: seg.startTime,
+                                        text: seg.text,
+                                        summary: '',
+                                        similarity: Math.min(
+                                            0.9,
+                                            0.5 + seg.score,
+                                        ), // Normalize basic score
+                                    }))
+                                }
+                            }
+                        }
+                    } catch (fallbackErr) {
+                        logger.warn(
+                            `Legacy fallback failed for lesson ${lessonId}: ${fallbackErr.message}`,
+                        )
+                    }
+                }
+            }
 
             logger.debug(
                 `Transcript vector search found ${results.length} chunks evaluating query: "${query}"`,
