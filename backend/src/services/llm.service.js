@@ -27,7 +27,8 @@ class LLMService {
                 case 'ollama':
                     this.provider = new OllamaProvider({
                         enabled: config.OLLAMA_ENABLED !== false,
-                        baseUrl: config.OLLAMA_BASE_URL || 'http://localhost:11434',
+                        baseUrl:
+                            config.OLLAMA_BASE_URL || 'http://localhost:11434',
                         model: config.OLLAMA_MODEL || 'llama3.1:latest',
                         temperature: config.OLLAMA_TEMPERATURE || 0.7,
                         maxTokens: config.OLLAMA_MAX_TOKENS || 2000,
@@ -49,7 +50,8 @@ class LLMService {
                     this.provider = new GeminiProvider({
                         enabled: true, // Gemini is enabled if API key is provided
                         apiKey: config.GEMINI_API_KEY,
-                        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+                        baseUrl:
+                            'https://generativelanguage.googleapis.com/v1beta',
                         model: config.GEMINI_MODEL || 'gemini-1.5-flash',
                         temperature: config.GEMINI_TEMPERATURE || 0.7,
                         maxTokens: config.GEMINI_MAX_TOKENS || 2000,
@@ -61,7 +63,9 @@ class LLMService {
                         enabled: true, // Claude is enabled if API key is provided
                         apiKey: config.ANTHROPIC_API_KEY,
                         baseUrl: 'https://api.anthropic.com/v1',
-                        model: config.ANTHROPIC_MODEL || 'claude-3-5-haiku-20241022',
+                        model:
+                            config.ANTHROPIC_MODEL ||
+                            'claude-3-5-haiku-20241022',
                         temperature: config.ANTHROPIC_TEMPERATURE || 0.7,
                         maxTokens: config.ANTHROPIC_MAX_TOKENS || 2000,
                     })
@@ -69,12 +73,13 @@ class LLMService {
 
                 default:
                     logger.warn(
-                        `Unknown provider: ${this.providerName}, falling back to ollama`
+                        `Unknown provider: ${this.providerName}, falling back to ollama`,
                     )
                     this.providerName = 'ollama'
                     this.provider = new OllamaProvider({
                         enabled: config.OLLAMA_ENABLED !== false,
-                        baseUrl: config.OLLAMA_BASE_URL || 'http://localhost:11434',
+                        baseUrl:
+                            config.OLLAMA_BASE_URL || 'http://localhost:11434',
                         model: config.OLLAMA_MODEL || 'llama3.1:latest',
                         temperature: config.OLLAMA_TEMPERATURE || 0.7,
                         maxTokens: config.OLLAMA_MAX_TOKENS || 2000,
@@ -82,7 +87,7 @@ class LLMService {
             }
 
             logger.info(
-                `LLM Service initialized with provider: ${this.providerName}`
+                `LLM Service initialized with provider: ${this.providerName}`,
             )
         } catch (error) {
             logger.error('Error initializing LLM provider:', error)
@@ -128,7 +133,11 @@ class LLMService {
         if (!this.provider) {
             throw new Error('LLM provider chưa được khởi tạo')
         }
-        return await this.provider.generateResponse(prompt, context, systemPrompt)
+        return await this.provider.generateResponse(
+            prompt,
+            context,
+            systemPrompt,
+        )
     }
 
     /**
@@ -142,7 +151,11 @@ class LLMService {
         if (!this.provider) {
             throw new Error('LLM provider chưa được khởi tạo')
         }
-        yield* this.provider.generateResponseStream(prompt, context, systemPrompt)
+        yield* this.provider.generateResponseStream(
+            prompt,
+            context,
+            systemPrompt,
+        )
     }
 
     /**
@@ -161,7 +174,7 @@ class LLMService {
         // Detect if query is about specific course content
         const isSpecificCourseQuery = this._isSpecificCourseQuery(
             query,
-            userContext
+            userContext,
         )
         // Detect if query is unrelated to programming/learning
         const isUnrelatedQuery = this._isUnrelatedToProgramming(query)
@@ -171,11 +184,11 @@ Nhiệm vụ của bạn là trả lời câu hỏi dựa trên kiến thức t�
 
 HƯỚNG DẪN:
 - Trả lời bằng tiếng Việt, tự nhiên và dễ hiểu
-- Ưu tiên sử dụng thông tin từ knowledge base được cung cấp bên dưới
-- CHỈ trả lời dựa trên thông tin từ KNOWLEDGE BASE, KHÔNG trộn lẫn với khóa học khác của học viên
+- CHỈ trả lời dựa trên thông tin từ KNOWLEDGE BASE bên dưới, KHÔNG sử dụng kiến thức bên ngoài nếu không chắc chắn.
+- BẮT BUỘC TRÍCH DẪN NGUỒN: Trong các Transcript Mẫu bên dưới, mỗi đoạn đều được gắn kèm thông tin Khóa học và Bài học. Hãy trích dẫn nó vào đầu câu hoặc cuối câu. Ví dụ: 'Theo bài học [Tên bài học] của khóa [Tên khóa học], giảng viên hướng dẫn rằng...'
 - Luôn khuyến khích và động viên học viên
 - Có thể đưa ra ví dụ cụ thể để giải thích
-- Giữ câu trả lời ngắn gọn nhưng đầy đủ thông tin
+- Giữ câu trả lời ngắn gọn, xuống dòng rõ ràng, đầy đủ thông tin hữu ích.
 
 `
 
@@ -207,7 +220,7 @@ HƯỚNG DẪN:
                 systemPrompt += `=== TRANSCRIPT (Nội dung từ video bài học) ===\n`
                 const transcriptsToInclude = searchResults.transcripts.slice(
                     0,
-                    3
+                    3,
                 )
                 transcriptsToInclude.forEach((t, idx) => {
                     // Calculate available space
@@ -280,24 +293,34 @@ HƯỚNG DẪN:
                 })
             }
 
-            // Courses - limit to 2 (increased from 1)
+            // Courses - limit to 4 (increased from 2)
             if (
                 searchResults.courses &&
                 searchResults.courses.length > 0 &&
                 currentLength < MAX_SYSTEM_PROMPT_LENGTH
             ) {
-                systemPrompt += `=== KHÓA HỌC LIÊN QUAN ===\n`
-                const coursesToInclude = searchResults.courses.slice(0, 2)
+                systemPrompt += `=== KHÓA HỌC GỢI Ý MẠNH NHẤT TỪ HỆ THỐNG ===\n`
+                const coursesToInclude = searchResults.courses.slice(0, 4)
                 coursesToInclude.forEach((course, idx) => {
                     const remainingSpace =
                         MAX_SYSTEM_PROMPT_LENGTH - currentLength
                     if (remainingSpace < 50) return
 
-                    const maxDescLength = Math.min(150, remainingSpace - 100) // Increased from 100
-                    const courseDesc = course.shortDescription
-                        ? course.shortDescription.substring(0, maxDescLength)
-                        : ''
-                    const courseInfo = `${idx + 1}. "${course.title}" (${course.level || 'N/A'})\n${courseDesc ? `   Mô tả: "${courseDesc}${courseDesc.length < course.shortDescription.length ? '...' : ''}"\n\n` : '\n'}`
+                    const maxDescLength = Math.min(200, remainingSpace - 100)
+                    let courseOutcome = (
+                        course.whatYouLearn ||
+                        course.shortDescription ||
+                        ''
+                    )
+                        .substring(0, maxDescLength)
+                        .replace(/\n/g, ' ')
+
+                    const courseInfo = `[Option ${idx + 1}]: "${course.title}"
+- Level: ${course.level || 'Mọi cấp độ'}
+- Tiêu chí: ⭐${parseFloat(course.ratingAvg || 0).toFixed(1)}/5 (${course.enrolledCount || 0} học viên)
+- Điểm phù hợp (System Score): ${parseFloat(course.finalScore || 0).toFixed(2)}
+- Tóm tắt: ${courseOutcome}${courseOutcome.length === maxDescLength ? '...' : ''}\n\n`
+
                     if (
                         currentLength + courseInfo.length <
                         MAX_SYSTEM_PROMPT_LENGTH
@@ -442,7 +465,7 @@ Nếu câu hỏi có thể liên quan đến nội dung khóa học cụ thể, 
 
         // Check if query contains unrelated keywords
         const hasUnrelatedKeyword = unrelatedKeywords.some((keyword) =>
-            queryLower.includes(keyword)
+            queryLower.includes(keyword),
         )
 
         // But allow if it's about programming (e.g., "cách làm website")
@@ -477,7 +500,7 @@ Nếu câu hỏi có thể liên quan đến nội dung khóa học cụ thể, 
             'thuật toán',
         ]
         const hasProgrammingKeyword = programmingKeywords.some((keyword) =>
-            queryLower.includes(keyword)
+            queryLower.includes(keyword),
         )
 
         // If has unrelated keyword but also has programming keyword, it's related
@@ -486,6 +509,143 @@ Nếu câu hỏi có thể liên quan đến nội dung khóa học cụ thể, 
         }
 
         return hasUnrelatedKeyword
+    }
+
+    /**
+     * Tự động trích xuất các bộ lọc tìm kiếm khóa học từ câu hỏi của người dùng
+     * @param {string} query - Câu hỏi người dùng
+     * @returns {Promise<Object>} Object chứa các bộ lọc (topic, level, categoryName, instructorName, isAskingForPath)
+     */
+    async extractSearchFilters(query) {
+        if (!query || query.trim() === '') {
+            return {
+                topic: query,
+                level: null,
+                categoryName: null,
+                instructorName: null,
+                intentType: 'RECOMMENDATION',
+                courseNames: [],
+                maxPrice: null,
+                maxDuration: null,
+                isFree: false,
+            }
+        }
+
+        try {
+            const systemPrompt = `Bạn là công cụ AI phân tích ý định tìm kiếm khóa học (Query Intent Extractor).
+Nhiệm vụ: Phân tích câu hỏi của người dùng và trích xuất thành ĐÚNG định dạng JSON. Bạn phải phân loại chính xác intentType.
+
+Cấu trúc JSON yêu cầu:
+{
+  "intentType": "Phải là 1 trong: RECOMMENDATION (gợi ý khóa học chung), INSTRUCTOR_SEARCH (tìm theo giảng viên), COURSE_INFO (hỏi chi tiết 1 khóa học), COURSE_COMPARISON (so sánh 2 hay nhiều khóa học), LEARNING_PATH (hỏi lộ trình học), NATURAL_SEARCH (tìm kiếm khóa học với bộ lọc phức tạp)",
+  "topic": "Từ khóa cốt lõi về chủ đề (nếu có), loại bỏ các từ nhiễu. Ví dụ: 'python', 'react', 'trí tuệ nhân tạo'",
+  "level": "Mức độ khóa học (chỉ được chọn: 'BEGINNER', 'INTERMEDIATE', 'ADVANCED', hoặc null nếu không rõ)",
+  "categoryName": "Tên danh mục nếu được đề cập (như 'Web Development', 'Mobile', 'Design', 'Data', 'AI', hoặc null)",
+  "instructorName": "Tên giảng viên nếu user muốn tìm khóa của ai đó (hoặc null)",
+  "courseNames": ["Tên khóa học 1", "Tên khóa học 2"] // Trích xuất tên các khóa học nếu user nhắc đến (rất quan trọng cho COURSE_INFO và COURSE_COMPARISON),
+  "maxPrice": Số nguyên // Mức giá tối đa user muốn tìm (nếu user nói <20$ thì đổi ra VNĐ tương ứng, 1$ ~ 25000đ, hoặc null),
+  "maxDuration": Số nguyên // Thời lượng khóa học tối đa tính bằng giờ (ví dụ <10 giờ => 10, hoặc null),
+  "isFree": boolean // true nếu user yêu cầu khóa học miễn phí
+}
+
+Quy tắc:
+- CHỈ TRẢ VỀ CHUỖI JSON HỢP LỆ, KHÔNG VĂN BẢN NGOÀI LỀ.
+- Không dùng Markdown block định dạng (ví dụ \`\`\`json).
+
+Ví dụ 1:
+Input: "Tôi mới bắt đầu, tư vấn khóa web cơ bản miễn phí"
+Output: {"intentType": "NATURAL_SEARCH", "topic": "web", "level": "BEGINNER", "categoryName": "Web Development", "instructorName": null, "courseNames": [], "maxPrice": null, "maxDuration": null, "isFree": true}
+
+Ví dụ 2:
+Input: "So sánh khóa React Pro và khóa NextJS Advanced"
+Output: {"intentType": "COURSE_COMPARISON", "topic": null, "level": null, "categoryName": null, "instructorName": null, "courseNames": ["React Pro", "NextJS Advanced"], "maxPrice": null, "maxDuration": null, "isFree": false}
+
+Ví dụ 3:
+Input: "Tôi thích thầy John, có khóa nào của thầy không?"
+Output: {"intentType": "INSTRUCTOR_SEARCH", "topic": null, "level": null, "categoryName": null, "instructorName": "John", "courseNames": [], "maxPrice": null, "maxDuration": null, "isFree": false}
+
+Ví dụ 4:
+Input: "Khóa Python Basic học những gì vậy?"
+Output: {"intentType": "COURSE_INFO", "topic": null, "level": null, "categoryName": null, "instructorName": null, "courseNames": ["Python Basic"], "maxPrice": null, "maxDuration": null, "isFree": false}
+
+Ví dụ 5:
+Input: "Cho tôi lộ trình học để làm AI Engineer"
+Output: {"intentType": "LEARNING_PATH", "topic": "AI Engineer", "level": null, "categoryName": "AI", "instructorName": null, "courseNames": [], "maxPrice": null, "maxDuration": null, "isFree": false}`
+
+            // Use the base generateResponse. Ideally we want low temperature here,
+            // but generateResponse uses provider's configured defaults. It works well enough in practice.
+            let responseText = await this.generateResponse(
+                query,
+                [],
+                systemPrompt,
+            )
+
+            // Extract real JSON from markdown code block if LLM wrap it
+            responseText = responseText
+                .replace(/```json/gi, '')
+                .replace(/```/g, '')
+                .trim()
+
+            const filters = JSON.parse(responseText)
+
+            // Validate level explicitly just in case LLM hallucinated
+            const validLevels = ['BEGINNER', 'INTERMEDIATE', 'ADVANCED']
+            if (
+                filters.level &&
+                !validLevels.includes(filters.level.toUpperCase())
+            ) {
+                filters.level = null
+            } else if (filters.level) {
+                filters.level = filters.level.toUpperCase()
+            }
+
+            // Ensure arrays are initialized
+            if (!Array.isArray(filters.courseNames)) {
+                filters.courseNames = filters.topic ? [filters.topic] : []
+            }
+
+            // Ensure intentType has a fallback
+            const validIntents = [
+                'RECOMMENDATION',
+                'INSTRUCTOR_SEARCH',
+                'COURSE_INFO',
+                'COURSE_COMPARISON',
+                'LEARNING_PATH',
+                'NATURAL_SEARCH',
+            ]
+            if (
+                !filters.intentType ||
+                !validIntents.includes(filters.intentType)
+            ) {
+                filters.intentType = 'RECOMMENDATION'
+            }
+
+            // Map old boolean fallback
+            if (filters.isAskingForPath) {
+                filters.intentType = 'LEARNING_PATH'
+            }
+
+            logger.info(
+                `[LLM Router] Extracted intent: ${JSON.stringify(filters)} from query: "${query}"`,
+            )
+            return filters
+        } catch (error) {
+            logger.warn(
+                `[LLM Router] Failed to extract filters, falling back to original query. Error: ${error.message}`,
+            )
+            // Fallback to simple matching if parsing fails
+            return {
+                topic: query,
+                level: null,
+                categoryName: null,
+                instructorName: null,
+                intentType: 'RECOMMENDATION',
+                courseNames: [],
+                maxPrice: null,
+                maxDuration: null,
+                isFree: false,
+            }
+        }
     }
 
     /**
@@ -520,7 +680,7 @@ Nếu câu hỏi có thể liên quan đến nội dung khóa học cụ thể, 
 
         // Check if query contains specific keywords
         const hasSpecificKeyword = specificKeywords.some((keyword) =>
-            queryLower.includes(keyword)
+            queryLower.includes(keyword),
         )
 
         // Check if user has current course/lesson context

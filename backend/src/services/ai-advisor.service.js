@@ -3,10 +3,71 @@ import logger from '../config/logger.config.js'
 
 class AIAdvisorService {
     /**
+     * Pipeline AI Advisor: Get Recommended Courses
+     * 1. Detect topic keywords
+     * 2. SQL metadata filtering (Tag match)
+     * 3. Vector semantic search (Fallback)
+     * 4. Combine results
+     * 5. Return top courses
+     * @param {string} query
+     * @returns {Promise<Array>}
+     */
+    async getRecommendedCourses(query) {
+        try {
+            // 1. Detect topic keywords
+            const intentObj = await llmService.extractSearchFilters(query)
+            const searchQuery = intentObj.topic || query
+            const filters = { level: intentObj.level }
+
+            // Use vectorSearchService which handles steps 2, 3, and 4 via hybridSearch
+            const vectorSearchService = (
+                await import('./vector-search.service.js')
+            ).default
+
+            // 2. Query course bằng tag match + 3. Fallback vector search + 4. Combine results
+            if (await vectorSearchService.isAvailable()) {
+                const combinedCourses = await vectorSearchService.hybridSearch(
+                    searchQuery,
+                    {
+                        limit: 8,
+                        published: false,
+                        filters: filters,
+                    },
+                )
+
+                // 5. Return top courses
+                return combinedCourses
+            } else {
+                // Fallback nếu không có vector DB
+                const knowledgeBaseService = (
+                    await import('./knowledge-base.service.js')
+                ).default
+                const courses = await knowledgeBaseService.searchCoursesByQuery(
+                    searchQuery,
+                    {
+                        published: false,
+                        limit: 8,
+                        orderBy: ['ratingAvg', 'enrolledCount', 'publishedAt'],
+                    },
+                )
+                return courses
+            }
+        } catch (error) {
+            logger.error('Error in getRecommendedCourses pipeline:', error)
+            return []
+        }
+    }
+
+    /**
      * Response cho advisor mode - sử dụng LLM để hiểu context nhưng chỉ gợi ý khóa học thực
      * Chỉ hiển thị khóa học khi user thực sự muốn xem, không ép buộc mỗi câu trả lời
      */
-    async generateAdvisorResponse(courses, query, conversationHistory = []) {
+    async generateAdvisorResponse(
+        courses,
+        query,
+        conversationHistory = [],
+        options = {},
+    ) {
         // Check if query is greeting or learning-related
         const isGreeting = this._isGreeting(query)
 
@@ -38,86 +99,235 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
             const availableCourses =
                 courses && courses.length > 0 ? courses : []
 
-            // Courses đã được filter bởi searchCoursesByQuery (với keywords),
-            // nên không cần filter lại. Sử dụng trực tiếp courses từ search.
-            const relevantCourses = availableCourses
+            // Use cached intent from buildContext() if available, avoid duplicate LLM call
+            const userIntentJSON =
+                options.intentObj ||
+                (await llmService.extractSearchFilters(query))
+
+            // ===== POST-SEARCH RELEVANCE FILTERING =====
+            // Filter courses from buildContext() to only keep truly relevant ones
+            // This prevents the LLM from seeing/recommending irrelevant courses
+            let relevantCourses = availableCourses
+
+            // 1. COURSE_INFO/COMPARISON: Search by exact course names
+            if (
+                (userIntentJSON.intentType === 'COURSE_INFO' ||
+                    userIntentJSON.intentType === 'COURSE_COMPARISON') &&
+                userIntentJSON.courseNames?.length > 0
+            ) {
+                const knowledgeBaseService = (
+                    await import('./knowledge-base.service.js')
+                ).default
+                const namedCourses =
+                    await knowledgeBaseService.getCoursesByNames(
+                        userIntentJSON.courseNames,
+                    )
+                if (namedCourses.length > 0) relevantCourses = namedCourses
+            }
+            // 2. INSTRUCTOR_SEARCH: Filter by instructor name
+            else if (
+                userIntentJSON.intentType === 'INSTRUCTOR_SEARCH' &&
+                userIntentJSON.instructorName
+            ) {
+                const instructorNameLower =
+                    userIntentJSON.instructorName.toLowerCase()
+                const instructorCourses = availableCourses.filter((c) => {
+                    const fullName = (
+                        c.instructor?.fullName || ''
+                    ).toLowerCase()
+                    return (
+                        fullName.includes(instructorNameLower) ||
+                        instructorNameLower.includes(fullName)
+                    )
+                })
+                if (instructorCourses.length > 0) {
+                    relevantCourses = instructorCourses
+                    logger.info(
+                        `[AI Advisor] Instructor filter: "${userIntentJSON.instructorName}" matched ${instructorCourses.length} courses`,
+                    )
+                } else {
+                    // If no instructor match found in hybrid results, search DB directly
+                    const knowledgeBaseService = (
+                        await import('./knowledge-base.service.js')
+                    ).default
+                    const dbCourses =
+                        await knowledgeBaseService.searchCoursesByQuery(
+                            userIntentJSON.instructorName,
+                            { limit: 8, published: false },
+                        )
+                    const dbInstructorCourses = dbCourses.filter((c) => {
+                        const fullName = (
+                            c.instructor?.fullName || ''
+                        ).toLowerCase()
+                        return (
+                            fullName.includes(instructorNameLower) ||
+                            instructorNameLower.includes(fullName)
+                        )
+                    })
+                    if (dbInstructorCourses.length > 0) {
+                        relevantCourses = dbInstructorCourses
+                        logger.info(
+                            `[AI Advisor] Instructor DB fallback: "${userIntentJSON.instructorName}" matched ${dbInstructorCourses.length} courses`,
+                        )
+                    }
+                    // If still no match, keep original courses but log warning
+                    else {
+                        logger.warn(
+                            `[AI Advisor] No courses found for instructor: "${userIntentJSON.instructorName}"`,
+                        )
+                    }
+                }
+            }
+            // 3. TOPIC-BASED INTENTS: Filter by topic relevance
+            else if (userIntentJSON.topic) {
+                const topicLower = userIntentJSON.topic.toLowerCase()
+                const topicKeywords = topicLower
+                    .split(/[\s,]+/)
+                    .filter((w) => w.length > 2)
+
+                const scoredCourses = availableCourses.map((c) => {
+                    const titleLower = (c.title || '').toLowerCase()
+                    // Only use shortDescription to avoid false matches in long descriptions
+                    const shortDescLower = (
+                        c.shortDescription || ''
+                    ).toLowerCase()
+                    const tagsLower = (c.courseTags || [])
+                        .map((ct) => (ct.tag?.name || '').toLowerCase())
+                        .join(' ')
+                    const catLower = (c.category?.name || '').toLowerCase()
+
+                    let score = 0
+                    for (const kw of topicKeywords) {
+                        if (titleLower.includes(kw)) score += 3 // Title match = strongest
+                        if (tagsLower.includes(kw)) score += 2 // Tag match = strong
+                        if (catLower.includes(kw)) score += 2 // Category match = strong
+                        if (shortDescLower.includes(kw)) score += 1 // Short desc match = weak
+                    }
+                    // Level matching bonus
+                    if (
+                        userIntentJSON.level &&
+                        c.level === userIntentJSON.level
+                    ) {
+                        score += 1
+                    }
+                    return { course: c, score, title: c.title }
+                })
+
+                // Log scores for debugging
+                logger.debug(
+                    `[AI Advisor] Topic scoring for "${userIntentJSON.topic}": ${scoredCourses.map((sc) => `"${sc.title?.substring(0, 30)}"=${sc.score}`).join(', ')}`,
+                )
+
+                // Minimum score threshold: require at least a title/tag/category match (score >= 2)
+                // Description-only matches (score=1) are too loose
+                const MIN_TOPIC_SCORE = 2
+                const matched = scoredCourses
+                    .filter((sc) => sc.score >= MIN_TOPIC_SCORE)
+                    .sort((a, b) => b.score - a.score)
+                    .map((sc) => sc.course)
+
+                if (matched.length > 0) {
+                    relevantCourses = matched
+                    logger.info(
+                        `[AI Advisor] Topic filter: "${userIntentJSON.topic}" matched ${matched.length}/${availableCourses.length} courses (threshold=${MIN_TOPIC_SCORE})`,
+                    )
+                } else {
+                    // Relaxed fallback: if strict threshold matches 0, try score > 0
+                    const relaxedMatch = scoredCourses
+                        .filter((sc) => sc.score > 0)
+                        .sort((a, b) => b.score - a.score)
+                        .map((sc) => sc.course)
+                    if (relaxedMatch.length > 0) {
+                        relevantCourses = relaxedMatch
+                        logger.info(
+                            `[AI Advisor] Topic filter (relaxed): "${userIntentJSON.topic}" matched ${relaxedMatch.length}/${availableCourses.length} courses`,
+                        )
+                    }
+                    // If still no match, keep original courses (vector search ranked them)
+                }
+            }
 
             // Xác định số lượng khóa học cần hiển thị dựa trên intent và số lượng có sẵn
-            const shouldShowCourses = userIntent.wantsToSeeCourses && relevantCourses.length > 0
-            const courseCount = this._determineCourseCount(relevantCourses.length, userIntent)
+            const shouldShowCourses =
+                userIntent.wantsToSeeCourses && relevantCourses.length > 0
+            const courseCount = this._determineCourseCount(
+                relevantCourses.length,
+                userIntent,
+            )
 
             // Build a prompt that prevents hallucination and only uses relevant courses
             // Chỉ đưa khóa học vào prompt nếu user thực sự muốn xem
             // QUAN TRỌNG: Chỉ đưa đúng số lượng khóa học mà chúng ta sẽ hiển thị
-            const coursesForPrompt = shouldShowCourses && courseCount > 0 
-                ? relevantCourses.slice(0, courseCount) 
-                : []
-            
+            const coursesForPrompt =
+                shouldShowCourses && courseCount > 0
+                    ? relevantCourses.slice(0, courseCount)
+                    : []
+
             const coursesList = coursesForPrompt
                 .map((c, i) => {
                     const durationLabel = this._formatDuration(c.durationHours)
-                    return `${i + 1}. ${c.title} (${durationLabel}, ${c.totalLessons} bài học)`
+                    const tagsStr = c.courseTags
+                        ? c.courseTags.map((ct) => ct.tag?.name).join(', ')
+                        : 'N/A'
+                    const catStr = c.category?.name || 'N/A'
+                    const instructorStr = c.instructor?.fullName || 'N/A'
+                    const ratingStr = `⭐${parseFloat(c.ratingAvg || 0).toFixed(1)}/5 (${c.ratingCount || 0} đánh giá, ${c.enrolledCount || 0} học viên)`
+                    return `${i + 1}. [ID: ${c.id}] ${c.title} - Phân loại: ${catStr} - Tags: ${tagsStr} (${durationLabel}, ${c.totalLessons} bài học) - Giảng viên: ${instructorStr}\nGiá trị tiền: ${c.price === 0 ? 'Miễn phí' : c.discountPrice || c.price}\nYêu cầu: ${c.requirements || 'N/A'}\nMục đích: ${c.courseObjectives || c.whatYouLearn || 'N/A'}\nĐánh giá: ${ratingStr}`
                 })
-                .join('\n')
+                .join('\n\n')
 
-            let prompt = `Bạn là trợ lý tư vấn khóa học lập trình thân thiện và súc tích. Người dùng nói: "${query}"\n\n`
+            // Build a dynamic prompt based on the intent intentType
+            let prompt = `Bạn là chuyên gia cố vấn khóa học của nền tảng học trực tuyến Bách Học.\n`
+            prompt += `Vai trò: Tư vấn khóa học phù hợp dựa HOÀN TOÀN vào dữ liệu hệ thống cung cấp.\n`
+            prompt += `Phong cách: Thân thiện, ngắn gọn, dùng emoji phù hợp, trả lời bằng tiếng Việt.\n\n`
+            prompt += `Hệ thống vừa tra cứu cơ sở dữ liệu và tìm ra danh sách khóa học khớp với yêu cầu:\n\n`
+            prompt += `<CONTEXT_COURSES>\n${coursesList || 'Trống'}\n</CONTEXT_COURSES>\n\n`
 
+            // Add conversation history for context continuity
+            if (conversationHistory && conversationHistory.length > 0) {
+                const recentHistory = conversationHistory.slice(-6) // Last 3 exchanges
+                const historyText = recentHistory
+                    .map(
+                        (msg) =>
+                            `${msg.senderType === 'user' ? 'User' : 'Advisor'}: ${msg.message.substring(0, 200)}`,
+                    )
+                    .join('\n')
+                prompt += `<CONVERSATION_HISTORY>\n${historyText}\n</CONVERSATION_HISTORY>\n\n`
+            }
+            prompt += `CÂU HỎI CỦA USER: "${query}"\n\n`
+
+            prompt += `# QUY TẮC SỐNG CÒN (CRITICAL INSTRUCTIONS):\n`
             if (shouldShowCourses && coursesList) {
-                prompt += `Khóa học có sẵn (${courseCount} khóa học liên quan):\n${coursesList}\n\n`
-                
-                // Template chung cho tất cả cases
-                prompt += `Hãy trả lời NGẮN GỌN và CÓ CẤU TRÚC RÕ RÀNG:\n`
-                prompt += `1. Xác nhận yêu cầu của người dùng\n`
-                prompt += `2. Giới thiệu khóa học phù hợp NHẤT (xuống dòng tự nhiên để tách các phần):`
-                prompt += `   - "${coursesForPrompt[0].title}"\n`
-                prompt += `   - Lý do ngắn gọn tại sao phù hợp (2-3 câu)\n`
-                
-                // Chỉ thêm phần khóa học khác nếu có nhiều hơn 1
-                if (courseCount > 1) {
-                    if (courseCount === 2) {
-                        prompt += `3. Nếu có khóa học thứ 2 cũng phù hợp, xuống dòng tự nhiên và nhắc đến:\n`
-                        prompt += `   - "${coursesForPrompt[1].title}"\n`
-                        prompt += `   - Lý do ngắn gọn (2-3 câu)\n`
-                    } else {
-                        // courseCount >= 3
-                        prompt += `3. Nhắc đến ${courseCount === 3 ? 'đầy đủ 2 khóa học còn lại' : '1-2 khóa học khác cũng phù hợp'}:\n`
-                        for (let i = 1; i < Math.min(courseCount, 4); i++) {
-                            prompt += `   - "${coursesForPrompt[i].title}"\n`
-                            prompt += `   - Lý do ngắn gọn (2-3 câu)\n`
-                        }
-                        if (courseCount === 3) {
-                            prompt += `   (BẮT BUỘC phải nhắc đến đầy đủ cả 3 khóa học)\n`
-                        }
-                    }
-                    prompt += `4. Hỏi thêm nếu cần (tùy chọn)\n\n`
-                } else {
-                    prompt += `3. Hỏi thêm nếu cần (tùy chọn)\n\n`
+                prompt += `1. BẠN CHỈ ĐƯỢC GỢI Ý HOẶC SO SÁNH CÁC KHÓA HỌC XUẤT HIỆN TRONG <CONTEXT_COURSES> BÊN TRÊN.\n`
+                prompt += `2. TUYỆT ĐỐI KHÔNG tự sáng tác, bịa đặt (hallucinate) tên khóa học mới không tồn tại.\n`
+                prompt += `3. CHẮT LỌC KHẮT KHE: Nếu TẤT CẢ khóa học trong danh sách đều KHÔNG LIÊN QUAN ĐẾN CÂU HỎI, HÃY XIN LỖI VÀ TRẢ LỜI RÕ: "Hiện tại hệ thống tôi chưa có khóa học chuyên đề này, bạn có muốn đổi chủ đề không?".\n`
+                // Append specific instructions based on intent type
+                switch (userIntentJSON.intentType) {
+                    case 'COURSE_COMPARISON':
+                        prompt += `4. HÃY SO SÁNH chi tiết các khóa học này về mức độ, thời lượng, giá học phí, và đối tượng phù hợp. Khuyên học viên chọn khóa nào tùy theo mục đích.\n`
+                        break
+                    case 'LEARNING_PATH':
+                        prompt += `4. Xây dựng LỘ TRÌNH học tập logic, theo từng bước (Step 1, Step 2...). Gợi ý học khóa nào trước, khóa nào sau dựa vào các khóa có trong <CONTEXT_COURSES>.\n`
+                        break
+                    case 'COURSE_INFO':
+                        prompt += `4. Trình bày THÔNG TIN CHI TIẾT về khóa học mà user hỏi. Nhấn mạnh vào: Mục tiêu khóa học, Nội dung chính, Thời lượng, Đối tượng.\n`
+                        break
+                    case 'INSTRUCTOR_SEARCH':
+                        prompt += `4. Nêu bật các khóa học của GIẢNG VIÊN này.\n`
+                        break
+                    default:
+                        prompt += `4. Trả lời thuyết phục, trích xuất chính xác ưu điểm của khóa học trong vòng 2-3 câu ngắn. Trình bày bằng gạch đầu dòng dễ nhìn cho user.\n`
+                        break
                 }
-                
-                prompt += `QUAN TRỌNG:\n`
-                prompt += `- Sử dụng xuống dòng tự nhiên để chia rõ các ý, KHÔNG viết thành một đoạn văn dài. Format response với line breaks để dễ đọc.\n`
-                prompt += `- Trả lời NGẮN GỌN, SÚC TÍCH, KHÔNG lặp lại thông tin\n`
-                prompt += `- Chỉ nhắc đến khóa học có trong danh sách trên. KHÔNG tạo ra khóa học mới.\n`
-                prompt += `- KHÔNG nhắc đến số lượng khóa học trong câu trả lời (ví dụ: "2 khóa học", "3 khóa học")\n`
-                prompt += `- Hệ thống sẽ tự động hiển thị danh sách khóa học bên dưới, bạn chỉ cần giới thiệu ngắn gọn.`
-            } else if (userIntent.wantsToSeeCourses && relevantCourses.length === 0) {
-                prompt += `Hiện không có khóa học phù hợp với yêu cầu của người dùng.\n\n`
-                prompt += `Hãy:\n`
-                prompt += `1. Thông báo lịch sự rằng chưa có khóa học phù hợp\n`
-                prompt += `2. Hỏi thêm thông tin để tìm khóa học gần nhất (lĩnh vực, level, mục tiêu)\n`
-                prompt += `3. Gợi ý các lĩnh vực lập trình liên quan`
             } else {
-                // User không muốn xem khóa học ngay, chỉ đang hỏi thông tin
-                prompt += `Người dùng đang hỏi thông tin hoặc trò chuyện, chưa yêu cầu xem khóa học cụ thể.\n\n`
-                prompt += `Hãy:\n`
-                prompt += `1. Trả lời câu hỏi một cách thân thiện và hữu ích\n`
-                prompt += `2. Nếu phù hợp, có thể gợi ý nhẹ nhàng về việc tìm khóa học (KHÔNG ép buộc)\n`
-                prompt += `3. KHÔNG liệt kê khóa học trừ khi người dùng yêu cầu cụ thể`
+                prompt += `1. MỤC <CONTEXT_COURSES> TRỐNG NÊN BẠN KHÔNG CÓ KHÓA HỌC ĐỂ GỢI Ý.\n`
+                prompt += `2. TUYỆT ĐỐI KHÔNG TỰ BỊA ĐẶT KHÓA HỌC MỚI.\n`
+                prompt += `3. HÃY LỊCH SỰ thông báo rằng hệ thống chưa có khóa học chủ đề này, và hỏi thêm họ muốn chuyển sang học mảng Front-end, Back-end hay AI không.\n`
             }
 
             // Use LLM to understand context and generate explanation
             const contextResponse = await llmService.generateResponse(prompt)
-            
+
             // TODO: Test xem có cần post-processing không
             // Tạm thời bỏ post-processing, tin tưởng model tự xử lý
             // Nếu test thấy cần, uncomment _postProcessResponse() và các hàm liên quan
@@ -127,19 +337,28 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
             // Validation: Xác định khóa học nào thực sự được LLM nhắc đến
             // Đơn giản hóa logic: Ưu tiên mentioned courses, fallback về top courses nếu cần
             let coursesToShow = []
-            if (shouldShowCourses && courseCount > 0 && coursesForPrompt.length > 0) {
-                const mentionedCourses = this._extractMentionedCourses(advisorMessage, coursesForPrompt)
-                
+            if (
+                shouldShowCourses &&
+                courseCount > 0 &&
+                coursesForPrompt.length > 0
+            ) {
+                const mentionedCourses = this._extractMentionedCourses(
+                    advisorMessage,
+                    coursesForPrompt,
+                )
+
                 // Sử dụng mentioned courses nếu:
                 // 1. Có mentioned courses VÀ
                 // 2. (Đủ số lượng HOẶC không phải strong intent - không ép buộc)
-                const shouldUseMentioned = mentionedCourses.length > 0 && 
-                    (mentionedCourses.length >= courseCount || userIntent.intentStrength !== 'strong')
-                
+                const shouldUseMentioned =
+                    mentionedCourses.length > 0 &&
+                    (mentionedCourses.length >= courseCount ||
+                        userIntent.intentStrength !== 'strong')
+
                 if (shouldUseMentioned) {
                     coursesToShow = mentionedCourses
                     logger.debug(
-                        `[AI Advisor] Using ${mentionedCourses.length} mentioned courses. Query: "${query}"`
+                        `[AI Advisor] Using ${mentionedCourses.length} mentioned courses. Query: "${query}"`,
                     )
                 } else {
                     // Fallback: Hiển thị top courses theo courseCount
@@ -147,11 +366,11 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
                     if (mentionedCourses.length > 0) {
                         logger.warn(
                             `[AI Advisor] LLM mentioned ${mentionedCourses.length} courses but expected ${courseCount}. ` +
-                            `Strong intent detected, showing top ${courseCount} courses instead. Query: "${query}"`
+                                `Strong intent detected, showing top ${courseCount} courses instead. Query: "${query}"`,
                         )
                     } else {
                         logger.debug(
-                            `[AI Advisor] No courses explicitly mentioned, showing top ${courseCount} courses. Query: "${query}"`
+                            `[AI Advisor] No courses explicitly mentioned, showing top ${courseCount} courses. Query: "${query}"`,
                         )
                     }
                 }
@@ -171,11 +390,18 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
             // Sử dụng cùng logic phân tích intent
             const availableCourses =
                 courses && courses.length > 0 ? courses : []
-            
+
             // Phân tích intent
-            const userIntent = this._analyzeUserIntent(query, conversationHistory)
-            const shouldShowCourses = userIntent.wantsToSeeCourses && availableCourses.length > 0
-            const courseCount = this._determineCourseCount(availableCourses.length, userIntent)
+            const userIntent = this._analyzeUserIntent(
+                query,
+                conversationHistory,
+            )
+            const shouldShowCourses =
+                userIntent.wantsToSeeCourses && availableCourses.length > 0
+            const courseCount = this._determineCourseCount(
+                availableCourses.length,
+                userIntent,
+            )
 
             let text = ''
             const queryLower = query.toLowerCase()
@@ -213,7 +439,9 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
                 text += `Sau đó tôi sẽ gợi ý khóa học phù hợp nhất! 💡`
             } else if (
                 queryLower.length < 5 ||
-                /^(ok|được|gì|vâng|okela|okie|cảm ơn|cam on|thanks|thank you)$/i.test(queryLower)
+                /^(ok|được|gì|vâng|okela|okie|cảm ơn|cam on|thanks|thank you)$/i.test(
+                    queryLower,
+                )
             ) {
                 // Too short or acknowledgment - không hiển thị khóa học
                 text = `👋 Bạn muốn biết gì thêm? Tôi có thể giúp bạn:\n\n`
@@ -225,7 +453,10 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
                 // General learning-related query
                 text = `✨ Bạn quan tâm đến: **${query}**\n\n`
                 // KHÔNG thêm message về số lượng khóa học để tránh bất đồng bộ
-                if (userIntent.wantsToSeeCourses && availableCourses.length === 0) {
+                if (
+                    userIntent.wantsToSeeCourses &&
+                    availableCourses.length === 0
+                ) {
                     text += `Hiện chưa có khóa học phù hợp với yêu cầu này. Hãy cho tôi biết lĩnh vực/ngôn ngữ bạn muốn học (AI, Python, Web, v.v.) để tôi gợi ý chính xác hơn!`
                 }
             }
@@ -233,20 +464,24 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
             // Lọc khóa học liên quan dựa trên intent
             const relevantCourses = shouldShowCourses
                 ? availableCourses.filter((course) =>
-                      this._isCourseRelevant(query, course)
+                      this._isCourseRelevant(query, course),
                   )
                 : []
 
             // Xác định số lượng thực tế cần hiển thị
-            const finalCourseCount = shouldShowCourses 
+            const finalCourseCount = shouldShowCourses
                 ? this._determineCourseCount(relevantCourses.length, userIntent)
                 : 0
 
             // Build sources - tái sử dụng helper method
-            const coursesToShow = shouldShowCourses && finalCourseCount > 0
-                ? relevantCourses.slice(0, finalCourseCount)
-                : []
-            const sources = this._buildSourcesFromCourses(coursesToShow, 'fallback')
+            const coursesToShow =
+                shouldShowCourses && finalCourseCount > 0
+                    ? relevantCourses.slice(0, finalCourseCount)
+                    : []
+            const sources = this._buildSourcesFromCourses(
+                coursesToShow,
+                'fallback',
+            )
 
             return { text, sources }
         }
@@ -292,17 +527,17 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
         ]
 
         // Check strong intent first
-        if (strongIntentPatterns.some(pattern => pattern.test(queryLower))) {
+        if (strongIntentPatterns.some((pattern) => pattern.test(queryLower))) {
             return { wantsToSeeCourses: true, intentStrength: 'strong' }
         }
 
         // Check no intent (trò chuyện chung, không liên quan khóa học)
-        if (noIntentPatterns.some(pattern => pattern.test(queryLower))) {
+        if (noIntentPatterns.some((pattern) => pattern.test(queryLower))) {
             return { wantsToSeeCourses: false, intentStrength: 'weak' }
         }
 
         // Check medium intent
-        if (mediumIntentPatterns.some(pattern => pattern.test(queryLower))) {
+        if (mediumIntentPatterns.some((pattern) => pattern.test(queryLower))) {
             // Nếu có từ khóa về lĩnh vực/technology, có thể user muốn xem khóa học
             // Nhưng không ép buộc, để LLM quyết định trong response
             return { wantsToSeeCourses: true, intentStrength: 'medium' }
@@ -323,7 +558,7 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
      * Build sources array từ danh sách courses
      * @param {Array} courses - Danh sách courses cần build sources
      * @param {string} context - Context để log (optional, default: 'main')
-     * @returns {Array} Sources array (max 3 courses)
+     * @returns {Array} Sources array (max 5 courses)
      */
     _buildSourcesFromCourses(courses, context = 'main') {
         if (!courses || courses.length === 0) {
@@ -349,12 +584,12 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
             instructor: course.instructor,
         }))
 
-        // Final validation: Đảm bảo sources không vượt quá 3
-        if (sources.length > 3) {
+        // Final validation: Đảm bảo sources không vượt quá 5
+        if (sources.length > 5) {
             logger.warn(
-                `[AI Advisor ${context}] Sources count (${sources.length}) exceeds maximum (3). Truncating to 3.`
+                `[AI Advisor ${context}] Sources count (${sources.length}) exceeds maximum (5). Truncating to 5.`,
             )
-            sources = sources.slice(0, 3)
+            sources = sources.slice(0, 5)
         }
 
         return sources
@@ -386,8 +621,8 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
             // Sử dụng các từ khóa quan trọng trong tên khóa học để tìm
             const titleWords = courseTitleLower
                 .split(/[:\-–—]/) // Tách theo dấu hai chấm, gạch ngang
-                .map(w => w.trim())
-                .filter(w => w.length > 5) // Chỉ lấy các từ dài (từ khóa quan trọng)
+                .map((w) => w.trim())
+                .filter((w) => w.length > 5) // Chỉ lấy các từ dài (từ khóa quan trọng)
 
             // Kiểm tra xem có từ khóa nào của tên khóa học xuất hiện trong response không
             let found = false
@@ -434,19 +669,19 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
      * Logic linh động: chỉ hiển thị khi thực sự cần thiết, không ép buộc
      * @param {number} availableCount - Số lượng khóa học có sẵn
      * @param {Object} intent - Intent analysis từ _analyzeUserIntent
-     * @returns {number} Số lượng khóa học nên hiển thị (0-3)
+     * @returns {number} Số lượng khóa học nên hiển thị (0-5)
      */
     _determineCourseCount(availableCount, intent) {
         if (availableCount === 0) return 0
         if (!intent.wantsToSeeCourses) return 0
 
         // Strong intent: User rõ ràng muốn xem khóa học
-        // Hiển thị 1-3 khóa học tùy theo số lượng có sẵn
+        // Hiển thị 1-5 khóa học tùy theo số lượng có sẵn
         if (intent.intentStrength === 'strong') {
             if (availableCount === 1) return 1
             if (availableCount === 2) return 2
-            // Nếu có 3+ khóa học, hiển thị 3 khóa học tốt nhất
-            return Math.min(3, availableCount)
+            // Nếu có 3+ khóa học, hiển thị tối đa 5 khóa học tốt nhất
+            return Math.min(5, availableCount)
         }
 
         // Medium intent: User có thể muốn xem, nhưng không ép buộc
@@ -480,8 +715,12 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
     _isCourseRelevant(query, course) {
         if (!query || query.trim().length === 0) return false
 
+        const tagStr =
+            course.courseTags?.map((ct) => ct.tag?.name).join(' ') || ''
+        const catStr = course.category?.name || ''
+
         const haystack =
-            `${course.title || ''} ${course.shortDescription || ''} ${course.description || ''} ${course.whatYouLearn || ''}`.toLowerCase()
+            `${course.title || ''} ${course.shortDescription || ''} ${course.description || ''} ${course.whatYouLearn || ''} ${tagStr} ${catStr}`.toLowerCase()
 
         // Filter out generic Vietnamese stopwords so we only match on meaningful tech keywords
         const stopwords = new Set([
@@ -552,7 +791,7 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
             .filter(
                 (w) =>
                     (w.length >= 3 || allowShortKeywords.has(w)) &&
-                    !stopwords.has(w)
+                    !stopwords.has(w),
             )
 
         if (keywords.length === 0) return false

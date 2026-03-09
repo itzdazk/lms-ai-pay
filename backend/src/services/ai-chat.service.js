@@ -32,7 +32,7 @@ class AIChatService {
         // Private conversation - must match current user
         if (conversation.userId !== userId) {
             const error = new Error(
-                'Truy cập bị từ chối: Cuộc hội thoại này thuộc về một người dùng khác'
+                'Truy cập bị từ chối: Cuộc hội thoại này thuộc về một người dùng khác',
             )
             error.statusCode = 403
             throw error
@@ -147,15 +147,18 @@ class AIChatService {
             // Create an initial assistant greeting message so AI is the first sender
             try {
                 let greetingText
-                
+
                 // For advisor mode, use advisor service to get greeting
                 if (mode === 'advisor') {
-                    const aiAdvisorService = (await import('./ai-advisor.service.js')).default
-                    const greetingResponse = await aiAdvisorService.generateAdvisorResponse(
-                        [], // No courses yet
-                        '', // Empty query triggers greeting
-                        [] // No conversation history
-                    )
+                    const aiAdvisorService = (
+                        await import('./ai-advisor.service.js')
+                    ).default
+                    const greetingResponse =
+                        await aiAdvisorService.generateAdvisorResponse(
+                            [], // No courses yet
+                            '', // Empty query triggers greeting
+                            [], // No conversation history
+                        )
                     greetingText = greetingResponse.text
                 } else {
                     // For tutor/general mode, use default greeting
@@ -187,12 +190,12 @@ class AIChatService {
             } catch (greetErr) {
                 logger.warn(
                     'Không thể tạo tin nhắn chào mừng ban đầu của AI:',
-                    greetErr
+                    greetErr,
                 )
             }
 
             logger.info(
-                `Tạo cuộc hội thoại ${conversation.id} cho người dùng ${userId}`
+                `Tạo cuộc hội thoại ${conversation.id} cho người dùng ${userId}`,
             )
             return conversation
         } catch (error) {
@@ -209,13 +212,13 @@ class AIChatService {
         conversationId,
         messageText,
         mode = 'course',
-        lessonId = null
+        lessonId = null,
     ) {
         try {
             // 1. Verify conversation access (handles both public advisor and private conversations)
             const conversation = await this.verifyConversationAccess(
                 conversationId,
-                userId
+                userId,
             )
 
             // 2. Lưu message của user
@@ -235,19 +238,19 @@ class AIChatService {
                 userId,
                 messageText,
                 conversationId,
-                { mode, dynamicLessonId: lessonId }
+                { mode, dynamicLessonId: lessonId },
             )
             const contextDuration = Date.now() - contextStartTime
 
             logger.debug(
-                `Knowledge base context đã được thiết lập trong ${contextDuration}ms`
+                `Knowledge base context đã được thiết lập trong ${contextDuration}ms`,
             )
 
             // 4. Get conversation history for context (use knowledge base service)
             const conversationHistory =
                 await knowledgeBaseService.getConversationHistory(
                     conversationId,
-                    10
+                    10,
                 )
 
             // 5. Generate response using Ollama (with improved fallback to template)
@@ -271,10 +274,10 @@ class AIChatService {
                                 () =>
                                     reject(
                                         new Error(
-                                            'Thời gian tạo của LLM đã hết hạn'
-                                        )
+                                            'Thời gian tạo của LLM đã hết hạn',
+                                        ),
                                     ),
-                                generationTimeout
+                                generationTimeout,
                             )
                         })
 
@@ -284,18 +287,20 @@ class AIChatService {
                             // Advisor mode: fetch courses first, then use LLM to generate smart response
                             const availableCourses =
                                 context.searchResults?.courses || []
-                            generationPromise = aiAdvisorService.generateAdvisorResponse(
-                                availableCourses,
-                                messageText,
-                                conversationHistory
-                            )
+                            generationPromise =
+                                aiAdvisorService.generateAdvisorResponse(
+                                    availableCourses,
+                                    messageText,
+                                    conversationHistory,
+                                    { intentObj: context.intentObj }, // Pass cached intent to avoid duplicate LLM call
+                                )
                         } else {
                             // Other modes: use standard LLM generation
                             generationPromise = this.generateOllamaResponse(
                                 messageText,
                                 conversationHistory,
                                 context,
-                                mode
+                                mode,
                             )
                         }
 
@@ -308,7 +313,7 @@ class AIChatService {
                         logger.info(
                             `Response generated in ${responseDuration}ms (mode: ${mode}) ` +
                                 `(health check: ${healthCheckDuration}ms, ` +
-                                `hasKnowledgeBase: ${context.searchResults.totalResults > 0})`
+                                `hasKnowledgeBase: ${context.searchResults.totalResults > 0})`,
                         )
                     } catch (ollamaError) {
                         const errorDuration = Date.now() - responseStartTime
@@ -317,13 +322,13 @@ class AIChatService {
                         // Log error with context
                         if (ollamaError.message?.includes('timeout')) {
                             logger.warn(
-                                `Thời gian tạo của LLM đã hết hạn sau ${errorDuration}ms, trở lại mẫu trả lời`
+                                `Thời gian tạo của LLM đã hết hạn sau ${errorDuration}ms, trở lại mẫu trả lời`,
                             )
                         } else {
                             logger.error(
                                 `Thất bại sau ${errorDuration}ms, trở lại mẫu trả lời:`,
                                 ollamaError.message,
-                                ollamaError.stack
+                                ollamaError.stack,
                             )
                         }
 
@@ -331,19 +336,19 @@ class AIChatService {
                         responseData = this.generateTemplateResponse(
                             context,
                             messageText,
-                            { error: fallbackReason }
+                            { error: fallbackReason },
                         )
                     }
                 } else {
                     const checkDuration = Date.now() - responseStartTime
                     fallbackReason = 'Dịch vụ LLM không khả dụng'
                     logger.warn(
-                        `LLM không khả dụng (kiểm tra trong ${checkDuration}ms), trở lại mẫu trả lời`
+                        `LLM không khả dụng (kiểm tra trong ${checkDuration}ms), trở lại mẫu trả lời`,
                     )
                     responseData = this.generateTemplateResponse(
                         context,
                         messageText,
-                        { reason: fallbackReason }
+                        { reason: fallbackReason },
                     )
                 }
             } catch (error) {
@@ -352,13 +357,13 @@ class AIChatService {
                 logger.error(
                     `Lỗi khi tạo trả lời (${fallbackReason}), trở lại mẫu trả lời:`,
                     error.message,
-                    error.stack
+                    error.stack,
                 )
                 // Fallback to template response
                 responseData = this.generateTemplateResponse(
                     context,
                     messageText,
-                    { error: fallbackReason }
+                    { error: fallbackReason },
                 )
             }
 
@@ -408,13 +413,13 @@ class AIChatService {
         messageText,
         mode = 'course',
         onChunk,
-        lessonId = null
+        lessonId = null,
     ) {
         try {
             // 1. Verify conversation access (handles both public advisor and private conversations)
             const conversation = await this.verifyConversationAccess(
                 conversationId,
-                userId
+                userId,
             )
 
             // 2. Lưu message của user
@@ -438,14 +443,14 @@ class AIChatService {
                 userId,
                 messageText,
                 conversationId,
-                { mode, dynamicLessonId: lessonId }
+                { mode, dynamicLessonId: lessonId },
             )
 
             // 4. Get conversation history
             const conversationHistory =
                 await knowledgeBaseService.getConversationHistory(
                     conversationId,
-                    5 // Reduced from 10 to speed up
+                    5, // Reduced from 10 to speed up
                 )
 
             // 5. Generate streaming response using Ollama
@@ -461,7 +466,7 @@ class AIChatService {
                     // Build system prompt
                     const systemPrompt = llmService.buildSystemPrompt(
                         context,
-                        mode
+                        mode,
                     )
 
                     // Stream response from LLM
@@ -469,76 +474,75 @@ class AIChatService {
                         for await (const chunk of llmService.generateResponseStream(
                             messageText,
                             conversationHistory,
-                            systemPrompt
+                            systemPrompt,
                         )) {
-                                fullResponse += chunk
-                                onChunk({
-                                    type: 'ai_chunk',
-                                    chunk: chunk,
-                                    accumulated: fullResponse,
-                                })
-                            }
-
-                            usedOllama = true
-
-                            // Extract sources and actions from context
-                            if (context.searchResults.transcripts.length > 0) {
-                                sources.push(
-                                    ...context.searchResults.transcripts
-                                        .slice(0, 3)
-                                        .map((t) => ({
-                                            type: 'transcript',
-                                            lessonId: t.lessonId,
-                                            lessonTitle: t.lessonTitle,
-                                            courseId: t.courseId,
-                                            courseTitle: t.courseTitle,
-                                            timestamp: t.timestamp,
-                                            videoUrl: t.videoUrl,
-                                            excerpt: t.excerpt,
-                                        }))
-                                )
-                            }
-                            if (context.searchResults.lessons.length > 0) {
-                                sources.push(
-                                    ...context.searchResults.lessons
-                                        .slice(0, 2)
-                                        .map((l) => ({
-                                            type: 'lesson',
-                                            lessonId: l.id,
-                                            lessonTitle: l.title,
-                                            courseId: l.courseId,
-                                            courseTitle: l.course?.title,
-                                        }))
-                                )
-                            }
-
-                            // Build suggested actions
-                            if (context.searchResults.transcripts.length > 0) {
-                                const topTranscript =
-                                    context.searchResults.transcripts[0]
-                                suggestedActions.push({
-                                    type: 'watch_video',
-                                    label: 'Xem video',
-                                    url: topTranscript.videoUrl,
-                                    timestamp: topTranscript.startTime,
-                                })
-                            }
-                            if (context.searchResults.lessons.length > 0) {
-                                suggestedActions.push({
-                                    type: 'view_lesson',
-                                    label: 'Xem bài học',
-                                    lessonId:
-                                        context.searchResults.lessons[0].id,
-                                })
-                            }
-                        } catch (streamError) {
-                            streamingError = streamError
-                            logger.error(
-                                'Lỗi trong quá trình truyền dòng của LLM:',
-                                streamError
-                            )
-                            // Continue to fallback
+                            fullResponse += chunk
+                            onChunk({
+                                type: 'ai_chunk',
+                                chunk: chunk,
+                                accumulated: fullResponse,
+                            })
                         }
+
+                        usedOllama = true
+
+                        // Extract sources and actions from context
+                        if (context.searchResults.transcripts.length > 0) {
+                            sources.push(
+                                ...context.searchResults.transcripts
+                                    .slice(0, 3)
+                                    .map((t) => ({
+                                        type: 'transcript',
+                                        lessonId: t.lessonId,
+                                        lessonTitle: t.lessonTitle,
+                                        courseId: t.courseId,
+                                        courseTitle: t.courseTitle,
+                                        timestamp: t.timestamp,
+                                        videoUrl: t.videoUrl,
+                                        excerpt: t.excerpt,
+                                    })),
+                            )
+                        }
+                        if (context.searchResults.lessons.length > 0) {
+                            sources.push(
+                                ...context.searchResults.lessons
+                                    .slice(0, 2)
+                                    .map((l) => ({
+                                        type: 'lesson',
+                                        lessonId: l.id,
+                                        lessonTitle: l.title,
+                                        courseId: l.courseId,
+                                        courseTitle: l.course?.title,
+                                    })),
+                            )
+                        }
+
+                        // Build suggested actions
+                        if (context.searchResults.transcripts.length > 0) {
+                            const topTranscript =
+                                context.searchResults.transcripts[0]
+                            suggestedActions.push({
+                                type: 'watch_video',
+                                label: 'Xem video',
+                                url: topTranscript.videoUrl,
+                                timestamp: topTranscript.startTime,
+                            })
+                        }
+                        if (context.searchResults.lessons.length > 0) {
+                            suggestedActions.push({
+                                type: 'view_lesson',
+                                label: 'Xem bài học',
+                                lessonId: context.searchResults.lessons[0].id,
+                            })
+                        }
+                    } catch (streamError) {
+                        streamingError = streamError
+                        logger.error(
+                            'Lỗi trong quá trình truyền dòng của LLM:',
+                            streamError,
+                        )
+                        // Continue to fallback
+                    }
 
                     // Fallback to template if LLM not available or streaming failed
                     if (
@@ -547,11 +551,11 @@ class AIChatService {
                         !fullResponse.trim()
                     ) {
                         logger.warn(
-                            'Trở lại mẫu trả lời (LLM không khả dụng hoặc truyền dòng thất bại)'
+                            'Trở lại mẫu trả lời (LLM không khả dụng hoặc truyền dòng thất bại)',
                         )
                         const templateResponse = this.generateTemplateResponse(
                             context,
-                            messageText
+                            messageText,
                         )
                         fullResponse = templateResponse.text
                         sources = templateResponse.sources || []
@@ -574,7 +578,7 @@ class AIChatService {
                     // LLM disabled, use template
                     const templateResponse = this.generateTemplateResponse(
                         context,
-                        messageText
+                        messageText,
                     )
                     fullResponse = templateResponse.text
                     sources = templateResponse.sources || []
@@ -589,7 +593,7 @@ class AIChatService {
                 // Fallback to template
                 const templateResponse = this.generateTemplateResponse(
                     context,
-                    messageText
+                    messageText,
                 )
                 fullResponse = templateResponse.text
                 sources = templateResponse.sources || []
@@ -644,7 +648,7 @@ class AIChatService {
         messageText,
         conversationHistory,
         context,
-        mode = 'course'
+        mode = 'course',
     ) {
         try {
             // Build system prompt with knowledge base
@@ -654,7 +658,7 @@ class AIChatService {
             const aiResponse = await llmService.generateResponse(
                 messageText,
                 conversationHistory,
-                systemPrompt
+                systemPrompt,
             )
 
             // Extract sources from context
@@ -672,7 +676,7 @@ class AIChatService {
                             timestamp: t.timestamp,
                             videoUrl: t.videoUrl,
                             excerpt: t.excerpt,
-                        }))
+                        })),
                 )
             }
             if (context.searchResults.lessons.length > 0) {
@@ -683,7 +687,7 @@ class AIChatService {
                         lessonTitle: l.title,
                         courseId: l.courseId,
                         courseTitle: l.course.title,
-                    }))
+                    })),
                 )
             }
 
@@ -755,7 +759,7 @@ class AIChatService {
             return await aiAdvisorService.generateAdvisorResponse(
                 searchResults.courses,
                 query,
-                [] // conversationHistory not available in template fallback
+                [], // conversationHistory not available in template fallback
             )
         }
 
@@ -768,7 +772,7 @@ class AIChatService {
         if (searchResults.transcripts.length > 0) {
             return this.generateTranscriptResponse(
                 searchResults.transcripts,
-                query
+                query,
             )
         }
 
@@ -777,7 +781,7 @@ class AIChatService {
             return this.generateLessonResponse(
                 searchResults.lessons,
                 query,
-                userContext
+                userContext,
             )
         }
 
@@ -793,7 +797,7 @@ class AIChatService {
         if (isAskingAboutContent && userContext.currentLesson) {
             return this.generateLessonContentResponse(
                 userContext.currentLesson,
-                query
+                query,
             )
         }
 
@@ -1009,7 +1013,7 @@ class AIChatService {
 
         // Check if query is asking about lesson content
         const isAskingAboutContent = /nội dung|content|bài học|lesson/i.test(
-            query
+            query,
         )
 
         if (isAskingAboutContent && userContext.currentLesson) {
@@ -1070,13 +1074,13 @@ class AIChatService {
         userId,
         page = 1,
         limit = 50,
-        order = 'asc'
+        order = 'asc',
     ) {
         try {
             // Verify conversation access (allows both public advisor and private conversations)
             const conversation = await this.verifyConversationAccess(
                 conversationId,
-                userId
+                userId,
             )
 
             const [messages, total] = await Promise.all([
@@ -1132,7 +1136,7 @@ class AIChatService {
 
             if (!message) {
                 const error = new Error(
-                    'Tin nhắn không tồn tại hoặc truy cập bị từ chối'
+                    'Tin nhắn không tồn tại hoặc truy cập bị từ chối',
                 )
                 error.statusCode = 404
                 throw error
@@ -1380,7 +1384,7 @@ class AIChatService {
             // Only owner can archive their conversation
             if (conversation.userId !== userId) {
                 const error = new Error(
-                    'Truy cập bị từ chối: Chỉ chủ sở hữu cuộc hội thoại mới có thể lưu trữ'
+                    'Truy cập bị từ chối: Chỉ chủ sở hữu cuộc hội thoại mới có thể lưu trữ',
                 )
                 error.statusCode = 403
                 throw error
@@ -1413,7 +1417,7 @@ class AIChatService {
             // Only owner can delete their conversation (advisor conversations are temporary and read-only)
             if (conversation.userId !== userId) {
                 const error = new Error(
-                    'Truy cập bị từ chối: Chỉ chủ sở hữu cuộc hội thoại mới có thể xóa'
+                    'Truy cập bị từ chối: Chỉ chủ sở hữu cuộc hội thoại mới có thể xóa',
                 )
                 error.statusCode = 403
                 throw error
@@ -1446,7 +1450,7 @@ class AIChatService {
             // Only owner can update their conversation (advisor conversations are read-only)
             if (conversation.userId !== userId) {
                 const error = new Error(
-                    'Truy cập bị từ chối: Chỉ chủ sở hữu cuộc hội thoại mới có thể cập nhật'
+                    'Truy cập bị từ chối: Chỉ chủ sở hữu cuộc hội thoại mới có thể cập nhật',
                 )
                 error.statusCode = 403
                 throw error

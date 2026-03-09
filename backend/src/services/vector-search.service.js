@@ -1,5 +1,5 @@
-// src/services/vector-search.service.js
 import { prisma } from '../config/database.config.js'
+import { Prisma } from '@prisma/client'
 import embeddingService from './embedding.service.js'
 import logger from '../config/logger.config.js'
 import config from '../config/app.config.js'
@@ -17,6 +17,7 @@ class VectorSearchService {
             limit = 20,
             threshold = config.RAG_SIMILARITY_THRESHOLD || 0.7, // Minimum similarity score (0-1)
             status = 'PUBLISHED', // Use uppercase to match database values
+            filters = {}, // Dynamic filters injected from Router
         } = options
 
         try {
@@ -42,6 +43,19 @@ class VectorSearchService {
 
             // 2. Convert to PostgreSQL array format
             const embeddingString = `[${queryEmbedding.join(',')}]`
+
+            // Build dynamic WHERE clauses for pre-filtering
+            const conditions = [Prisma.sql`c.status = ${status}`]
+            if (filters.level) {
+                conditions.push(Prisma.sql`c.level = ${filters.level}`)
+            }
+            if (filters.categoryId) {
+                conditions.push(
+                    Prisma.sql`c.category_id = ${filters.categoryId}`,
+                )
+            }
+
+            const finalWhere = Prisma.sql`${Prisma.join(conditions, ' AND ')}`
 
             // 3. Vector similarity search using cosine distance
             // Note: This requires pgvector extension to be installed
@@ -84,7 +98,7 @@ class VectorSearchService {
                     1 - (c.embedding::vector <=> ${embeddingString}::vector) as similarity
                 FROM courses c
                 WHERE 
-                    c.status = ${status}
+                    ${finalWhere}
                     AND c.embedding IS NOT NULL
                     AND (1 - (c.embedding::vector <=> ${embeddingString}::vector)) >= ${threshold}
                 ORDER BY c.embedding::vector <=> ${embeddingString}::vector
@@ -131,9 +145,10 @@ class VectorSearchService {
      */
     async hybridSearch(query, options = {}) {
         const {
-            vectorWeight = config.RAG_VECTOR_WEIGHT || 0.7,
-            keywordWeight = config.RAG_KEYWORD_WEIGHT || 0.3,
+            vectorWeight = config.RAG_VECTOR_WEIGHT || 0.6,
+            keywordWeight = config.RAG_KEYWORD_WEIGHT || 0.15,
             limit = 20,
+            filters = {},
         } = options
 
         try {
@@ -153,6 +168,7 @@ class VectorSearchService {
                 knowledgeBaseService.searchCoursesByQuery(query, {
                     published: false,
                     limit: searchLimit,
+                    ...filters,
                 }),
             ])
 
@@ -160,6 +176,26 @@ class VectorSearchService {
                 logger.warn(
                     `[Hybrid Search Alert] Vector Search trả về 0 kết quả cho Query: "${query}". Hệ thống đã Fallback 100% sang Keyword Search. Vui lòng kiểm tra lại quá trình sinh Embeddings cho khóa học!`,
                 )
+            }
+
+            // Hydrate vectorResults with courseTags and category for tagMatchBonus
+            if (vectorResults.length > 0) {
+                const vectorIds = vectorResults.map((c) => c.id)
+                const enrichedCourses = await prisma.course.findMany({
+                    where: { id: { in: vectorIds } },
+                    include: {
+                        courseTags: { include: { tag: true } },
+                        category: true,
+                    },
+                })
+                const enrichMap = new Map(enrichedCourses.map((c) => [c.id, c]))
+                vectorResults.forEach((c) => {
+                    const extra = enrichMap.get(c.id)
+                    if (extra) {
+                        c.courseTags = extra.courseTags
+                        c.category = extra.category
+                    }
+                })
             }
 
             logger.debug(
@@ -174,6 +210,7 @@ class VectorSearchService {
                 vectorWeight,
                 keywordWeight,
                 Math.max(limit, 8), // Đảm bảo có ít nhất 8 courses để chọn top limit
+                query,
             )
 
             return combined
@@ -194,6 +231,7 @@ class VectorSearchService {
         vectorWeight,
         keywordWeight,
         limit,
+        query = '',
     ) {
         const courseMap = new Map()
 
@@ -229,13 +267,87 @@ class VectorSearchService {
             }
         })
 
+        // Normalize query with synonyms
+        let queryLower = (query || '').toLowerCase()
+        const synonyms = {
+            nodejs: 'node.js',
+            reactjs: 'react js',
+            nextjs: 'next.js',
+            vuejs: 'vue.js',
+            'dot net': '.net',
+            dotnet: '.net',
+            'c sharp': 'c#',
+            csharp: 'c#',
+            cpp: 'c++',
+            'c plus plus': 'c++',
+            ai: 'trí tuệ nhân tạo',
+            ml: 'machine learning',
+        }
+        for (const [key, value] of Object.entries(synonyms)) {
+            queryLower = queryLower.replace(
+                new RegExp(`\\b${key}\\b`, 'g'),
+                value,
+            )
+        }
+
+        const queryWords = queryLower
+            .split(/[^\p{L}\p{N}+#.-]+/u)
+            .filter((w) => w.length > 2)
+
         // Calculate final score and sort
         const combined = Array.from(courseMap.values())
-            .map((item) => ({
-                ...item.course,
-                finalScore: item.vectorScore + item.keywordScore,
-                vectorSimilarity: item.vectorSimilarity,
-            }))
+            .map((item) => {
+                const course = item.course
+                const ratingAvg = parseFloat(course.ratingAvg || 0)
+                const enrolledCount = parseFloat(course.enrolledCount || 0)
+
+                // Rating bonus: up to 0.15 for 5-star
+                const ratingBonus = (ratingAvg / 5) * 0.15
+                // Popularity bonus: up to 0.10 for 1000+ students
+                const enrollBonus = Math.min(enrolledCount / 1000, 1) * 0.1
+
+                // Tag/Title exact match bonus
+                let tagMatchBonus = 0
+                if (queryWords.length > 0) {
+                    const tagNamesStr = (
+                        course.courseTags
+                            ?.map((ct) => ct.tag?.name)
+                            .join(' ') || ''
+                    ).toLowerCase()
+                    const tagSlugsStr = (
+                        course.courseTags
+                            ?.map((ct) => ct.tag?.slug)
+                            .join(' ') || ''
+                    ).toLowerCase()
+                    const catName = (course.category?.name || '').toLowerCase()
+                    const catSlug = (course.category?.slug || '').toLowerCase()
+                    const titleStr = (course.title || '').toLowerCase()
+
+                    for (const word of queryWords) {
+                        if (
+                            tagNamesStr.includes(word) ||
+                            tagSlugsStr.includes(word) ||
+                            catName.includes(word) ||
+                            catSlug.includes(word) ||
+                            titleStr.includes(word)
+                        ) {
+                            tagMatchBonus = 0.8
+                            break
+                        }
+                    }
+                }
+
+                return {
+                    ...course,
+                    finalScore:
+                        item.vectorScore +
+                        item.keywordScore +
+                        ratingBonus +
+                        enrollBonus +
+                        tagMatchBonus,
+                    vectorSimilarity: item.vectorSimilarity,
+                }
+            })
             .sort((a, b) => b.finalScore - a.finalScore)
             .slice(0, limit)
 

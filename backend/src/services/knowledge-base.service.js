@@ -108,8 +108,14 @@ class KnowledgeBaseService {
         lessonId = null,
         courseId = null,
         userId = null,
-        enrolledCourseIds = null,
+        enrolledCourseIds = [],
     ) {
+        // Reduced from 15 to 7 to prevent context overflow while keeping best matches
+        // Tăng lên 7 để phù hợp với Metadata-Aware Chunks
+        const MAX_TRANSCRIPT_RESULTS = 7
+
+        let allResults = []
+
         try {
             // Check if user is asking for full transcript content or what they learned
             const isAskingForFullTranscript =
@@ -632,154 +638,175 @@ class KnowledgeBaseService {
             let courses = []
             let lessons = []
             let transcripts = []
+            let intentObj = undefined
 
             if (mode === 'advisor') {
-                // Advisor mode: Search courses to provide real recommendations
-                // RAG ENABLED: Use vector search (semantic) + keyword search (hybrid)
-                // FALLBACK: Use keyword search only if RAG disabled or unavailable
+                // 1. Triệu hồi LLM Router để nhận diện ý định
+                const llmService = (await import('./llm.service.js')).default
+                intentObj = await llmService.extractSearchFilters(query)
 
-                // Check if RAG is enabled
-                const useRAG = config.RAG_ENABLED !== false
-                let vectorSearchAvailable = false
+                // Dùng topic đã tóm gọn để đo lường Vector chuẩn hơn
+                const searchQuery = intentObj.topic || query
+                const filters = { level: intentObj.level }
 
-                if (useRAG) {
-                    try {
-                        // Dynamic import to avoid circular dependency
-                        const vectorSearchService = (
-                            await import('./vector-search.service.js')
-                        ).default
-                        vectorSearchAvailable =
-                            await vectorSearchService.isAvailable()
+                // === INSTRUCTOR_SEARCH: Query DB directly by instructor name ===
+                // Vector search is ineffective for instructor queries since embeddings
+                // don't encode instructor names well
+                if (
+                    intentObj.intentType === 'INSTRUCTOR_SEARCH' &&
+                    intentObj.instructorName
+                ) {
+                    logger.info(
+                        `Advisor: Instructor search for "${intentObj.instructorName}"`,
+                    )
+                    const instructorNameLower =
+                        intentObj.instructorName.toLowerCase()
 
-                        if (vectorSearchAvailable) {
-                            // Try Redis cache first (faster than DB query)
-                            const cachedCourses =
-                                await redisCacheService.getCachedAdvisorSearch(
-                                    query,
-                                )
-                            if (cachedCourses) {
-                                courses = cachedCourses
-                                logger.debug(
-                                    `Advisor (RAG): Using Redis cache for query: ${query.substring(0, 50)}`,
-                                )
-                            } else {
-                                // Use hybrid search (vector + keyword) if enabled
-                                if (config.RAG_HYBRID_SEARCH !== false) {
-                                    logger.debug(
-                                        `Advisor (RAG Hybrid): Searching with vector + keyword`,
-                                    )
-                                    courses =
-                                        await vectorSearchService.hybridSearch(
-                                            query,
-                                            {
-                                                limit: 8,
-                                                published: false,
-                                            },
-                                        )
-                                } else {
-                                    // Pure vector search
-                                    logger.debug(
-                                        `Advisor (RAG Vector): Searching with vector only`,
-                                    )
-                                    courses =
-                                        await vectorSearchService.searchCoursesByVector(
-                                            query,
-                                            {
-                                                limit: 8,
-                                                status: 'PUBLISHED', // Use uppercase to match database
-                                            },
-                                        )
-                                }
-
-                                // Cache results in Redis (async, non-blocking)
-                                if (courses.length > 0) {
-                                    redisCacheService
-                                        .cacheAdvisorSearch(query, courses)
-                                        .catch((err) => {
-                                            logger.warn(
-                                                'Failed to cache advisor search in Redis',
-                                                err.message,
-                                            )
-                                        })
-                                }
-
-                                // If no results, try fallback to keyword search
-                                if (
-                                    courses.length === 0 &&
-                                    query &&
-                                    query.trim()
-                                ) {
-                                    logger.debug(
-                                        `Advisor (RAG): No vector results, falling back to keyword search`,
-                                    )
-                                    courses = await this.searchCoursesByQuery(
-                                        query,
-                                        {
-                                            published: false,
-                                            limit: 8,
-                                            orderBy: [
-                                                'ratingAvg',
-                                                'enrolledCount',
-                                                'publishedAt',
-                                            ],
-                                        },
-                                    )
-                                }
-                            }
-                        } else {
-                            logger.warn(
-                                'RAG enabled but vector search not available (pgvector not installed or no embeddings)',
-                            )
-                        }
-                    } catch (error) {
-                        logger.error(
-                            'Error in RAG search, falling back to keyword search:',
-                            error,
+                    // Query all published courses and filter by instructor
+                    const allCourses = await this.searchCoursesByQuery('', {
+                        published: false,
+                        limit: 20,
+                        orderBy: ['ratingAvg', 'enrolledCount', 'publishedAt'],
+                    })
+                    courses = allCourses.filter((c) => {
+                        const fullName = (
+                            c.instructor?.fullName || ''
+                        ).toLowerCase()
+                        return (
+                            fullName.includes(instructorNameLower) ||
+                            instructorNameLower.includes(fullName)
                         )
-                        vectorSearchAvailable = false
-                    }
+                    })
+                    logger.info(
+                        `Advisor: Found ${courses.length} courses for instructor "${intentObj.instructorName}"`,
+                    )
                 }
+                // === STANDARD SEARCH: Use hybrid/vector/keyword search ===
+                else {
+                    // Check if RAG is enabled
+                    const useRAG = config.RAG_ENABLED !== false
+                    let vectorSearchAvailable = false
 
-                // Fallback to keyword search if RAG disabled or unavailable
-                if (!useRAG || !vectorSearchAvailable || courses.length === 0) {
-                    // Try Redis cache first (faster than DB query)
-                    const cachedCourses =
-                        await redisCacheService.getCachedAdvisorSearch(query)
-                    if (cachedCourses) {
-                        courses = cachedCourses
-                        logger.debug(
-                            `Advisor (Keyword): Using Redis cache for query: ${query.substring(0, 50)}`,
-                        )
-                    } else {
-                        // Cache miss: query database with keyword search
-                        courses = await this.searchCoursesByQuery(query, {
-                            published: false, // Show all courses regardless of status for advisor recommendations
-                            limit: 8, // Optimized: 8 courses đủ để rank và chọn best 4 (giảm từ 20)
-                            orderBy: [
-                                'ratingAvg',
-                                'enrolledCount',
-                                'publishedAt',
-                            ],
-                        })
+                    if (useRAG) {
+                        try {
+                            const vectorSearchService = (
+                                await import('./vector-search.service.js')
+                            ).default
+                            vectorSearchAvailable =
+                                await vectorSearchService.isAvailable()
 
-                        // Cache results in Redis (async, non-blocking)
-                        redisCacheService
-                            .cacheAdvisorSearch(query, courses)
-                            .catch((err) => {
+                            if (vectorSearchAvailable) {
+                                // Bỏ qua Redis Cache hoặc dùng Original Query làm Key
+                                const cachedCourses =
+                                    await redisCacheService.getCachedAdvisorSearch(
+                                        query, // Giữ nguyên cache
+                                    )
+                                if (cachedCourses) {
+                                    courses = cachedCourses
+                                    logger.debug(
+                                        `Advisor (RAG): Using Redis cache for query`,
+                                    )
+                                } else {
+                                    // Luôn dùng Hybrid Search với Filters Cứng
+                                    if (config.RAG_HYBRID_SEARCH !== false) {
+                                        logger.debug(
+                                            `Advisor (RAG Hybrid): Searching "${searchQuery}" with Pre-filter: ${intentObj.level || 'ANY'}`,
+                                        )
+                                        courses =
+                                            await vectorSearchService.hybridSearch(
+                                                searchQuery, // Tìm bằng topic cốt lõi
+                                                {
+                                                    limit: 8, // Trả ra Top 8 cho Re-ranker
+                                                    published: false,
+                                                    filters: filters, // Pass Pre-filter SQL xuống
+                                                },
+                                            )
+                                    } else {
+                                        logger.debug(
+                                            `Advisor (RAG Vector): Searching with vector only (Filters: ${intentObj.level})`,
+                                        )
+                                        courses =
+                                            await vectorSearchService.searchCoursesByVector(
+                                                searchQuery,
+                                                {
+                                                    limit: 8,
+                                                    status: 'PUBLISHED',
+                                                    filters: filters,
+                                                },
+                                            )
+                                    }
+
+                                    // Cache results in Redis (async, non-blocking)
+                                    if (courses.length > 0) {
+                                        redisCacheService
+                                            .cacheAdvisorSearch(query, courses)
+                                            .catch((err) => {
+                                                logger.warn(
+                                                    'Failed to cache advisor search in Redis',
+                                                    err.message,
+                                                )
+                                            })
+                                    }
+
+                                    // If no results, try fallback to keyword search
+                                    if (
+                                        courses.length === 0 &&
+                                        query &&
+                                        query.trim()
+                                    ) {
+                                        logger.debug(
+                                            `Advisor (RAG): No vector results, falling back to keyword search`,
+                                        )
+                                        courses =
+                                            await this.searchCoursesByQuery(
+                                                query,
+                                                {
+                                                    published: false,
+                                                    limit: 8,
+                                                    orderBy: [
+                                                        'ratingAvg',
+                                                        'enrolledCount',
+                                                        'publishedAt',
+                                                    ],
+                                                },
+                                            )
+                                    }
+                                }
+                            } else {
                                 logger.warn(
-                                    'Failed to cache advisor search in Redis',
-                                    err.message,
+                                    'RAG enabled but vector search not available (pgvector not installed or no embeddings)',
                                 )
-                            })
-
-                        // If search returned no results but user provided a query, try broader search
-                        if (courses.length === 0 && query && query.trim()) {
-                            logger.debug(
-                                `Advisor search returned 0 results for "${query}", fetching top courses as fallback`,
+                            }
+                        } catch (error) {
+                            logger.error(
+                                'Error in RAG search, falling back to keyword search:',
+                                error,
                             )
-                            courses = await this.searchCoursesByQuery('', {
-                                published: false,
-                                limit: 8, // Optimized: giảm từ 20 xuống 8
+                            vectorSearchAvailable = false
+                        }
+                    }
+
+                    // Fallback to keyword search if RAG disabled or unavailable
+                    if (
+                        !useRAG ||
+                        !vectorSearchAvailable ||
+                        courses.length === 0
+                    ) {
+                        // Try Redis cache first (faster than DB query)
+                        const cachedCourses =
+                            await redisCacheService.getCachedAdvisorSearch(
+                                query,
+                            )
+                        if (cachedCourses) {
+                            courses = cachedCourses
+                            logger.debug(
+                                `Advisor (Keyword): Using Redis cache for query: ${query.substring(0, 50)}`,
+                            )
+                        } else {
+                            // Cache miss: query database with keyword search
+                            courses = await this.searchCoursesByQuery(query, {
+                                published: false, // Show all courses regardless of status for advisor recommendations
+                                limit: 8, // Optimized: 8 courses đủ để rank và chọn best 4 (giảm từ 20)
                                 orderBy: [
                                     'ratingAvg',
                                     'enrolledCount',
@@ -787,25 +814,51 @@ class KnowledgeBaseService {
                                 ],
                             })
 
-                            // Cache fallback results too
-                            if (courses.length > 0) {
-                                redisCacheService
-                                    .cacheAdvisorSearch(query, courses)
-                                    .catch((err) => {
-                                        logger.warn(
-                                            'Failed to cache fallback search in Redis',
-                                            err.message,
-                                        )
-                                    })
+                            // Cache results in Redis (async, non-blocking)
+                            redisCacheService
+                                .cacheAdvisorSearch(query, courses)
+                                .catch((err) => {
+                                    logger.warn(
+                                        'Failed to cache advisor search in Redis',
+                                        err.message,
+                                    )
+                                })
+
+                            // If search returned no results but user provided a query, try broader search
+                            if (courses.length === 0 && query && query.trim()) {
+                                logger.debug(
+                                    `Advisor search returned 0 results for "${query}", fetching top courses as fallback`,
+                                )
+                                courses = await this.searchCoursesByQuery('', {
+                                    published: false,
+                                    limit: 8, // Optimized: giảm từ 20 xuống 8
+                                    orderBy: [
+                                        'ratingAvg',
+                                        'enrolledCount',
+                                        'publishedAt',
+                                    ],
+                                })
+
+                                // Cache fallback results too
+                                if (courses.length > 0) {
+                                    redisCacheService
+                                        .cacheAdvisorSearch(query, courses)
+                                        .catch((err) => {
+                                            logger.warn(
+                                                'Failed to cache fallback search in Redis',
+                                                err.message,
+                                            )
+                                        })
+                                }
                             }
                         }
                     }
-                }
+                } // end else (standard search)
 
                 lessons = []
                 transcripts = []
                 logger.debug(
-                    `Advisor mode: Found ${courses.length} courses for recommendations (RAG: ${vectorSearchAvailable ? 'enabled' : 'disabled'})`,
+                    `Advisor mode: Found ${courses.length} courses for recommendations`,
                 )
             } else if (mode === 'course' && targetLessonId) {
                 // Restrict to the exact lesson's transcript; searchInTranscripts already
@@ -849,6 +902,8 @@ class KnowledgeBaseService {
                 conversationHistory,
                 query,
                 mode,
+                // Pass intentObj to avoid duplicate LLM extractSearchFilters call in advisor service
+                intentObj: mode === 'advisor' ? intentObj : undefined,
             }
 
             // Cache search results (without userContext which is user-specific)
@@ -1360,7 +1415,50 @@ class KnowledgeBaseService {
     _extractKeywords(query) {
         if (!query || query.trim().length === 0) return []
 
+        let normalizedQuery = query.toLowerCase()
+        const synonyms = {
+            nodejs: 'node.js',
+            reactjs: 'react js',
+            nextjs: 'next.js',
+            vuejs: 'vue.js',
+            'dot net': '.net',
+            dotnet: '.net',
+            'c sharp': 'c#',
+            csharp: 'c#',
+            cpp: 'c++',
+            'c plus plus': 'c++',
+            ai: 'trí tuệ nhân tạo',
+            ml: 'machine learning',
+        }
+        for (const [key, value] of Object.entries(synonyms)) {
+            normalizedQuery = normalizedQuery.replace(
+                new RegExp(`\\b${key}\\b`, 'g'),
+                value,
+            )
+        }
+
         const stopwords = new Set([
+            'hoc',
+            'học',
+            'muon',
+            'muốn',
+            'toi',
+            'tôi',
+            'ban',
+            'bạn',
+            'lam',
+            'làm',
+            'viec',
+            'việc',
+            'can',
+            'cần',
+            'gi',
+            'gì',
+            'the',
+            'thế',
+            'nào',
+            'phu',
+            'phù',
             'hoc',
             'học',
             'muon',
@@ -1401,6 +1499,26 @@ class KnowledgeBaseService {
             'cảm ơn',
             'on',
             'ơn',
+            'hãy',
+            'hay',
+            'gợi',
+            'ý',
+            'cho',
+            'một',
+            'những',
+            'các',
+            'của',
+            'là',
+            'và',
+            'với',
+            'như',
+            'được',
+            'trong',
+            'vào',
+            'ra',
+            'thêm',
+            'tìm',
+            'tim',
         ])
 
         const allowShortKeywords = new Set([
@@ -1413,11 +1531,11 @@ class KnowledgeBaseService {
             'ui',
             'ux',
             'sql',
+            'aws',
         ])
 
-        return query
-            .toLowerCase()
-            .split(/[^\p{L}\p{N}+#.]+/u)
+        return normalizedQuery
+            .split(/[^\p{L}\p{N}+#.-]+/u)
             .filter((w) => w.length > 0)
             .filter(
                 (w) =>
@@ -1497,6 +1615,79 @@ class KnowledgeBaseService {
             popularityScore * 1.0 +
             freshnessScore * 0.5
         )
+    }
+
+    /**
+     * Get courses by exact or fuzzy name matching
+     * Used by advisor for COURSE_INFO and COURSE_COMPARISON intents
+     * @param {string[]} courseNames - Array of course names to search
+     * @returns {Promise<Array>} Matched courses
+     */
+    async getCoursesByNames(courseNames) {
+        if (!courseNames || courseNames.length === 0) return []
+
+        try {
+            const orConditions = courseNames.flatMap((name) => [
+                { title: { contains: name, mode: 'insensitive' } },
+                { title: { startsWith: name, mode: 'insensitive' } },
+            ])
+
+            const courses = await prisma.course.findMany({
+                where: { OR: orConditions },
+                select: {
+                    id: true,
+                    title: true,
+                    slug: true,
+                    shortDescription: true,
+                    description: true,
+                    thumbnailUrl: true,
+                    level: true,
+                    price: true,
+                    discountPrice: true,
+                    ratingAvg: true,
+                    ratingCount: true,
+                    enrolledCount: true,
+                    durationHours: true,
+                    totalLessons: true,
+                    requirements: true,
+                    whatYouLearn: true,
+                    courseObjectives: true,
+                    instructor: {
+                        select: {
+                            id: true,
+                            fullName: true,
+                            avatarUrl: true,
+                        },
+                    },
+                    publishedAt: true,
+                    category: {
+                        select: {
+                            id: true,
+                            name: true,
+                        },
+                    },
+                    courseTags: {
+                        select: {
+                            tag: {
+                                select: {
+                                    id: true,
+                                    name: true,
+                                },
+                            },
+                        },
+                    },
+                },
+                take: 10,
+            })
+
+            logger.info(
+                `getCoursesByNames: Found ${courses.length} courses for names: ${courseNames.join(', ')}`,
+            )
+            return courses
+        } catch (error) {
+            logger.error('Error in getCoursesByNames:', error)
+            return []
+        }
     }
 
     /**
