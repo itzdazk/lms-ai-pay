@@ -296,33 +296,45 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
             }
             prompt += `CÂU HỎI CỦA USER: "${query}"\n\n`
 
-            prompt += `# QUY TẮC SỐNG CÒN (CRITICAL INSTRUCTIONS):\n`
+            prompt += `# QUY TẮC BẮT BUỘC (CRITICAL INSTRUCTIONS):\n`
             if (shouldShowCourses && coursesList) {
-                prompt += `1. BẠN CHỈ ĐƯỢC GỢI Ý HOẶC SO SÁNH CÁC KHÓA HỌC XUẤT HIỆN TRONG <CONTEXT_COURSES> BÊN TRÊN.\n`
-                prompt += `2. TUYỆT ĐỐI KHÔNG tự sáng tác, bịa đặt (hallucinate) tên khóa học mới không tồn tại.\n`
-                prompt += `3. CHẮT LỌC KHẮT KHE: Nếu TẤT CẢ khóa học trong danh sách đều KHÔNG LIÊN QUAN ĐẾN CÂU HỎI, HÃY XIN LỖI VÀ TRẢ LỜI RÕ: "Hiện tại hệ thống tôi chưa có khóa học chuyên đề này, bạn có muốn đổi chủ đề không?".\n`
+                const courseCount = coursesForPrompt.length
+                prompt += `1. DANH SÁCH KHÓA HỌC TRONG <CONTEXT_COURSES> LÀ NGUỒN DỮ LIỆU DUY NHẤT CỦA BẠN.\n`
+                prompt += `2. BẮT BUỘC SỬ DỤNG CHÍNH XÁC TÊN KHÓA HỌC như trong <CONTEXT_COURSES> (copy nguyên văn, KHÔNG đổi tên, KHÔNG rút gọn, KHÔNG viết tắt).\n`
+                prompt += `3. TUYỆT ĐỐI CẤM tự bịa đặt (hallucinate) tên khóa học mới KHÔNG CÓ trong danh sách trên. Đây là lỗi NGHIÊM TRỌNG NHẤT.\n`
+                prompt += `4. Hiện hệ thống tìm được ĐÚNG ${courseCount} khóa học phù hợp. BẠN CHỈ ĐƯỢC GỢI Ý TỐI ĐA ${courseCount} KHÓA HỌC, KHÔNG THÊM.\n`
+                prompt += `5. Nếu TẤT CẢ khóa học trong danh sách đều KHÔNG LIÊN QUAN đến câu hỏi → xin lỗi và hỏi user đổi chủ đề.\n`
+                prompt += `6. KHÔNG nói "một số khóa học" hay liệt kê nhiều hơn ${courseCount} khóa.\n\n`
+
+                // Few-shot example
+                prompt += `# VÍ DỤ ĐÚNG (khi chỉ có 1 khóa trong CONTEXT_COURSES):\n`
+                prompt += `User: "Tôi muốn học React"\n`
+                prompt += `<CONTEXT_COURSES>\n1. [ID: 1] ReactJS Từ Cơ Bản Đến Nâng Cao (React 18 & Hooks) - ...\n</CONTEXT_COURSES>\n`
+                prompt += `→ Trả lời đúng: "Hiện hệ thống có khóa **ReactJS Từ Cơ Bản Đến Nâng Cao (React 18 & Hooks)** rất phù hợp với bạn! Khóa học này bao gồm..."\n`
+                prompt += `→ SAI: "Đây là một vài khóa: React cơ bản, React nâng cao, Figma cho designer..." (❌ bịa đặt tên)\n\n`
+
                 // Append specific instructions based on intent type
                 switch (userIntentJSON.intentType) {
                     case 'COURSE_COMPARISON':
-                        prompt += `4. HÃY SO SÁNH chi tiết các khóa học này về mức độ, thời lượng, giá học phí, và đối tượng phù hợp. Khuyên học viên chọn khóa nào tùy theo mục đích.\n`
+                        prompt += `NHIỆM VỤ: SO SÁNH chi tiết các khóa học về mức độ, thời lượng, giá, đối tượng phù hợp.\n`
                         break
                     case 'LEARNING_PATH':
-                        prompt += `4. Xây dựng LỘ TRÌNH học tập logic, theo từng bước (Step 1, Step 2...). Gợi ý học khóa nào trước, khóa nào sau dựa vào các khóa có trong <CONTEXT_COURSES>.\n`
+                        prompt += `NHIỆM VỤ: Xây dựng LỘ TRÌNH học tập logic (Step 1, Step 2...) từ các khóa trong <CONTEXT_COURSES>.\n`
                         break
                     case 'COURSE_INFO':
-                        prompt += `4. Trình bày THÔNG TIN CHI TIẾT về khóa học mà user hỏi. Nhấn mạnh vào: Mục tiêu khóa học, Nội dung chính, Thời lượng, Đối tượng.\n`
+                        prompt += `NHIỆM VỤ: Trình bày THÔNG TIN CHI TIẾT: mục tiêu, nội dung chính, thời lượng, đối tượng.\n`
                         break
                     case 'INSTRUCTOR_SEARCH':
-                        prompt += `4. Nêu bật các khóa học của GIẢNG VIÊN này.\n`
+                        prompt += `NHIỆM VỤ: Nêu bật các khóa học của GIẢNG VIÊN mà user hỏi.\n`
                         break
                     default:
-                        prompt += `4. Trả lời thuyết phục, trích xuất chính xác ưu điểm của khóa học trong vòng 2-3 câu ngắn. Trình bày bằng gạch đầu dòng dễ nhìn cho user.\n`
+                        prompt += `NHIỆM VỤ: Giới thiệu ngắn gọn ưu điểm của từng khóa học (2-3 câu/khóa). Dùng gạch đầu dòng.\n`
                         break
                 }
             } else {
-                prompt += `1. MỤC <CONTEXT_COURSES> TRỐNG NÊN BẠN KHÔNG CÓ KHÓA HỌC ĐỂ GỢI Ý.\n`
-                prompt += `2. TUYỆT ĐỐI KHÔNG TỰ BỊA ĐẶT KHÓA HỌC MỚI.\n`
-                prompt += `3. HÃY LỊCH SỰ thông báo rằng hệ thống chưa có khóa học chủ đề này, và hỏi thêm họ muốn chuyển sang học mảng Front-end, Back-end hay AI không.\n`
+                prompt += `1. MỤC <CONTEXT_COURSES> TRỐNG → KHÔNG CÓ KHÓA HỌC ĐỂ GỢI Ý.\n`
+                prompt += `2. TUYỆT ĐỐI CẤM TỰ BỊA ĐẶT KHÓA HỌC MỚI.\n`
+                prompt += `3. Lịch sự thông báo hệ thống chưa có khóa học chủ đề này, hỏi user muốn tìm hiểu mảng nào khác.\n`
             }
 
             // Use LLM to understand context and generate explanation
