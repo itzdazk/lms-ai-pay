@@ -277,7 +277,7 @@ Dựa trên thông tin của bạn, tôi sẽ gợi ý những khóa học tốt
                 .join('\n\n')
 
             // Build a dynamic prompt based on the intent intentType
-            let prompt = `Bạn là chuyên gia cố vấn khóa học của nền tảng học trực tuyến Bách Học.\n`
+            let prompt = `Bạn là chuyên gia cố vấn khóa học của nền tảng học trực tuyến EduLearn.\n`
             prompt += `Vai trò: Tư vấn khóa học phù hợp dựa HOÀN TOÀN vào dữ liệu hệ thống cung cấp.\n`
             prompt += `Phong cách: Thân thiện, ngắn gọn, dùng emoji phù hợp, trả lời bằng tiếng Việt.\n\n`
             prompt += `Hệ thống vừa tra cứu cơ sở dữ liệu và tìm ra danh sách khóa học khớp với yêu cầu:\n\n`
